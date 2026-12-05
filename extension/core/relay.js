@@ -13,6 +13,7 @@ const { slimForPhone } = require('./slim');
 const { deviceIdFor } = require('./store');
 const { loadSecureChannel, loadTotp } = require('./identity');
 const files = require('./files');
+const { IncomingFiles, MAX_UPLOAD } = require('./incoming');
 const { LinkedPaths, loadLinkParser } = require('./links');
 const { isInside } = require('./attachments');
 const { fileURLToPath, pathToFileURL } = require('url');
@@ -180,7 +181,8 @@ class RelayServer extends EventEmitter {
    * @param {string} [o.homeDir]  the home folder, which a link never opens (the user's, if not given)
    * @param {import('./preview').PreviewManager|null} [o.previews]  opens the pages the agent links to (none: not offered)
    * @param {() => number[]} [o.blockedPorts]  more ports on this computer that are never opened as pages
-   * @param {(req: object) => Promise<{uri:string, path:string}>} [o.saveUpload]
+   * @param {(req: {deviceId: string, session: string, name: string, mime: string}) => Promise<string>|string} [o.uploadFolder]
+   *   where a file a device sends for a session is saved (none: devices can't send files); see IncomingFiles
    * @param {string} [o.pwaDir]
    * @param {(level: string, msg: string) => void} [o.log]
    */
@@ -193,6 +195,8 @@ class RelayServer extends EventEmitter {
     this.failures = new Map();
     this.server = null;
     this.port = 0;
+    // Files devices send, also across their reconnects.
+    this.incoming = o.uploadFolder ? new IncomingFiles({ folder: o.uploadFolder, log: this.log }) : null;
   }
 
   async listen(port = 0, host = '127.0.0.1') {
@@ -230,6 +234,7 @@ class RelayServer extends EventEmitter {
     if (this.server) await new Promise((resolve) => this.server.close(() => resolve()));
     this.server = null;
     this.links?.flush();
+    await this.incoming?.closeAll();
   }
 
   /** Active phone connections that completed authentication. */
@@ -275,8 +280,9 @@ class RelayServer extends EventEmitter {
     for (const c of [...this.connections]) {
       if (c.deviceId === deviceId || (c.device && c.device.id === deviceId)) c.revoke();
     }
-    // And the pages it opened on this computer.
+    // And the pages it opened on this computer, and the files it was sending.
     this.o.previews?.forgetDevice(deviceId);
+    this.incoming?.forgetDevice(deviceId);
   }
 
   /**
@@ -568,6 +574,8 @@ class DeviceConnection extends EventEmitter {
       ...(o.restartAgentHost ? { restartAgent: 1 } : {}),
       // Opening the pages that run on this computer (preview.js); 0: not with this tunnel.
       previews: o.previews && this.relay.links ? 1 : 0,
+      // Files sent in pieces, up to maxUpload bytes, going on after a dropped connection (incoming.js).
+      ...(this.relay.incoming ? { uploads: 2, maxUpload: MAX_UPLOAD } : {}),
       ...extras,
     });
     this.log('info', `Device "${fresh.name}" connected from ${this.meta.ip}`);
@@ -997,23 +1005,31 @@ class DeviceConnection extends EventEmitter {
         this.relay.emit('push-test', this.device.id);
         break;
       case 'upload': {
-        if (!o.saveUpload) {
+        // A whole file in one message, from an older app.
+        const incoming = this.relay.incoming;
+        if (!incoming) {
           await this.sendControl({ t: 'upload.result', id: m.id, ok: false, error: 'Uploads are disabled' });
           break;
         }
         try {
           const data = Buffer.from(String(m.data || ''), 'base64');
-          if (data.length > 25 * 1024 * 1024) throw new Error('File is larger than 25 MB');
-          const r = await o.saveUpload({ deviceId: this.device.id, session: m.session, name: sanitizeText(m.name, 120), mime: sanitizeText(m.mime, 100), data });
+          const r = await incoming.saveWhole({ deviceId: this.device.id, session: typeof m.session === 'string' ? m.session.slice(0, 2000) : '', name: sanitizeText(m.name, 200), mime: sanitizeText(m.mime, 100), data });
           await this.sendControl({ t: 'upload.result', id: m.id, ok: true, uri: r.uri, path: r.path });
         } catch (err) {
           await this.sendControl({ t: 'upload.result', id: m.id, ok: false, error: err.message });
         }
         break;
       }
+      case 'upload.begin':
+      case 'upload.piece':
+      case 'upload.cancel':
+        // Not awaited, like files: a big file must not hold up the chat. Pieces still reach the file in order.
+        this._upload(m).catch((err) => this.log('warn', `Receiving a file failed: ${err?.message || err}`));
+        break;
       case 'forget':
         o.store.remove(this.device.id);
         o.previews?.forgetDevice(this.device.id);
+        this.relay.incoming?.forgetDevice(this.device.id);
         this.relay.emit('device-removed', this.device.id);
         this.close(4401, 'Device forgotten');
         break;
@@ -1055,6 +1071,30 @@ class DeviceConnection extends EventEmitter {
       await reply({ ok: true, url: r.url, expiresIn: r.expiresIn, address: r.address });
     } catch (err) {
       await fail(err?.code || 'error', err?.message || 'Could not open this page');
+    }
+  }
+
+  /**
+   * A file sent in pieces (`upload.begin`, `upload.piece`, `upload.cancel`; see IncomingFiles): every
+   * begin and piece gets an `upload.state` with the same id and `re` (`begin`, or the piece's offset),
+   * saying how much of the file the computer has, and where it's saved once all of it is there.
+   */
+  async _upload(m) {
+    const incoming = this.relay.incoming;
+    if (typeof m.id !== 'string' || !/^[\w-]{1,80}$/.test(m.id) || this.revoked || !this.device) return undefined;
+    if (m.t === 'upload.cancel') return incoming?.cancel(this.device.id, m.id);
+    const re = m.t === 'upload.begin' ? 'begin' : m.offset;
+    const reply = (r) => this.sendControl({ t: 'upload.state', id: m.id, re, ...r }).catch(() => {});
+    if (!incoming) return reply({ ok: false, code: 'unsupported', error: 'Sending files to this computer is turned off' });
+    try {
+      // Called right away (before anything is awaited), so the pieces of a file keep their order.
+      const r = await (m.t === 'upload.begin'
+        ? incoming.begin({ deviceId: this.device.id, id: m.id, session: typeof m.session === 'string' ? m.session.slice(0, 2000) : '', name: sanitizeText(m.name, 200), mime: sanitizeText(m.mime, 100), size: m.size })
+        : incoming.piece({ deviceId: this.device.id, id: m.id, offset: m.offset, data: Buffer.from(typeof m.data === 'string' ? m.data : '', 'base64') }));
+      if (m.t === 'upload.begin' && r.offset === 0 && !r.path) this.log('info', `Device "${this.device.name}" is sending a file (${m.size} bytes)`);
+      return reply({ ok: true, ...r });
+    } catch (err) {
+      return reply({ ok: false, code: err?.code || 'error', error: err?.message || 'Your computer could not save the file', ...(Number.isSafeInteger(err?.offset) ? { offset: err.offset } : {}) });
     }
   }
 

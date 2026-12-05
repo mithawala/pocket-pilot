@@ -1172,6 +1172,96 @@ test('pages: a computer that can\'t open them says so, and so does an older one'
   }
 });
 
+test('files from the phone: any file goes in pieces through the encrypted channel and on after a dropped connection; stopped or from a removed device, nothing is left', async () => {
+  const { uploadFile, prepareFile } = await import('../pwa/js/lib/uploads.js');
+  const { MAX_UPLOAD } = require('../extension/core/incoming.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-relay-up-'));
+  const asked = [];
+  const logs = [];
+  const env = await setupRelay({ policy: { requireApproval: false, passkey: 'off' }, relayOptions: { uploadFolder: (req) => (asked.push(req), dir), log: (l, m) => logs.push(m) } });
+  const parts = () => fs.readdirSync(dir).filter((n) => n.endsWith('.part'));
+  let conn;
+  try {
+    const record = await pairWithHost({ fragment: await env.newFragment(), deviceName: 'Phone', platform: 'iOS', webauthn: {} });
+    conn = new HostConnection(record, { webauthn: {} });
+    const ready = waitEvent(conn, 'ready');
+    conn.start();
+    await ready;
+    assert.equal(conn.uploadsInPieces, true);
+    assert.equal(conn.maxUpload, MAX_UPLOAD);
+
+    const begins = [];
+    const begin = env.relay.incoming.begin.bind(env.relay.incoming);
+    env.relay.incoming.begin = async (req) => {
+      const r = await begin(req);
+      begins.push(r.offset);
+      return r;
+    };
+    // The connection drops once the first piece is in: the song goes on from there after the reconnect.
+    const bytes = crypto.randomBytes(1536 * 1024 + 5);
+    const song = await prepareFile(new File([bytes], 'Låt.mp3', { type: 'audio/mpeg' }));
+    let dropped = false;
+    const items = await uploadFile(conn, 'copilotcli:/s1', song, {
+      onProgress: (p) => {
+        if (dropped || !(p.sent > 0)) return;
+        dropped = true;
+        for (const c of [...env.relay.connections]) c.terminate();
+      },
+    });
+    const saved = /saved on this machine at: (.+)$/m.exec(items[0].modelRepresentation)[1];
+    assert.ok(fs.readFileSync(saved).equals(bytes), 'byte for byte');
+    assert.equal(path.dirname(saved), dir);
+    assert.match(path.basename(saved), /-Låt\.mp3$/);
+    assert.equal(begins.length, 2);
+    assert.equal(begins[0], 0);
+    assert.ok(begins[1] > 0, `went on from ${begins[1]}`);
+    assert.deepEqual(asked[0], { deviceId: conn.welcome.deviceId, session: 'copilotcli:/s1', name: 'Låt.mp3', mime: 'audio/mpeg' });
+    assert.equal(logs.filter((m) => /is sending a file/.test(m)).length, 1);
+    assert.ok(logs.some((m) => m.includes(`Saved a file from a device: ${saved} (${bytes.length} bytes)`)));
+    assert.deepEqual(parts(), []);
+
+    // An older app sends a file whole, in one message.
+    const whole = await conn.upload({ session: 'copilotcli:/s1', name: 'notes.txt', mime: 'text/plain', data: Buffer.from('hello').toString('base64') });
+    assert.equal(fs.readFileSync(whole.path, 'utf8'), 'hello');
+
+    // Stopped: what arrived is removed.
+    const film = await prepareFile(new File([crypto.randomBytes(3 * 1024 * 1024)], 'film.mov', { type: 'video/quicktime' }));
+    const ctrl = new AbortController();
+    await assert.rejects(uploadFile(conn, 'copilotcli:/s1', film, { signal: ctrl.signal, onProgress: (p) => p.sent > 0 && ctrl.abort() }), { code: 'cancelled' });
+    await waitUntil(() => parts().length === 0 && env.relay.incoming.transfers.size === 1, 5000);
+
+    // On its way from a device that is removed: removed too.
+    await conn.uploadBegin({ id: 'from-a-lost-phone', session: 'copilotcli:/s1', name: 'clip.mp4', mime: 'video/mp4', size: 100 });
+    await conn.uploadPiece('from-a-lost-phone', 0, Buffer.alloc(10).toString('base64'));
+    assert.equal(parts().length, 1);
+    env.relay.revokeDevice(conn.welcome.deviceId);
+    await waitUntil(() => parts().length === 0);
+    assert.equal(env.relay.incoming.transfers.size, 0);
+  } finally {
+    conn?.stop();
+    await env.cleanup();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('files from the phone: a computer that takes none says so', async () => {
+  const env = await setupRelay({ policy: { requireApproval: false, passkey: 'off' } });
+  let conn;
+  try {
+    const record = await pairWithHost({ fragment: await env.newFragment(), deviceName: 'Phone', platform: 'iOS', webauthn: {} });
+    conn = new HostConnection(record, { webauthn: {} });
+    const ready = waitEvent(conn, 'ready');
+    conn.start();
+    await ready;
+    assert.equal(conn.uploadsInPieces, false);
+    await assert.rejects(conn.uploadBegin({ id: 'x1', session: 's', name: 'a.mp3', mime: 'audio/mpeg', size: 3 }), { code: 'unsupported' });
+    await assert.rejects(conn.upload({ session: 's', name: 'a.mp3', mime: 'audio/mpeg', data: 'AAAA' }), /Uploads are disabled/);
+  } finally {
+    conn?.stop();
+    await env.cleanup();
+  }
+});
+
 test('agent host: when it stops while a phone is opening a chat, the phone is told what was opening, and the computer logs it', async () => {
   const logs = [];
   const env = await setupRelay({ policy: { requireApproval: false, passkey: 'off' }, relayOptions: { log: (l, m) => logs.push(`${l} ${m}`) } });

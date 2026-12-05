@@ -6,7 +6,7 @@ import { normalizeCode } from '../core/totp.js';
 import { openSocket, SocketClosedError } from './socket.js';
 import { lookupHostUrl } from './rendezvous.js';
 
-export const APP_VERSION = '0.10.0';
+export const APP_VERSION = '0.11.0';
 // How long a typed authenticator code may still go along with a reconnect (codes last 30-90 seconds).
 const CODE_REUSE_MS = 75 * 1000;
 // A message over 64 MB (a very long chat) arrives with every string over 64 KB trimmed: tool output and
@@ -433,8 +433,8 @@ export class HostConnection extends EventTarget {
       this._setState('unpaired', 'This device was removed on your computer.');
     }
     if (m.t === 'ahp.status' && m.connected) this.hostDown = 0;
-    if (m.t === 'upload.result' || m.t === 'push.result' || m.t === 'pong' || m.t === 'files.result' || m.t === 'preview.result') {
-      const key = m.t === 'upload.result' ? `upload:${m.id}` : m.t === 'files.result' ? `files:${m.id}` : m.t === 'preview.result' ? `preview:${m.id}` : m.t;
+    if (m.t === 'upload.result' || m.t === 'push.result' || m.t === 'pong' || m.t === 'files.result' || m.t === 'preview.result' || m.t === 'upload.state') {
+      const key = m.t === 'upload.result' ? `upload:${m.id}` : m.t === 'files.result' ? `files:${m.id}` : m.t === 'preview.result' ? `preview:${m.id}` : m.t === 'upload.state' ? `upload.state:${m.id}:${m.re}` : m.t;
       const p = this._pending.get(key);
       if (p) {
         this._pending.delete(key);
@@ -539,6 +539,50 @@ export class HostConnection extends EventTarget {
     const r = await this._request(`upload:${id}`, { t: 'upload', id, session, name, mime, data }, 180000);
     if (!r.ok) throw new Error(r.error || 'Upload failed');
     return r;
+  }
+
+  /**
+   * Whether the computer takes files in pieces (any size up to `maxUpload`, going on after a dropped
+   * connection: uploadBegin, uploadPiece, uploadCancel). Older ones take a file whole, up to 20 MB.
+   */
+  get uploadsInPieces() {
+    return (this.welcome?.uploads || 0) >= 2;
+  }
+
+  /** The largest file the computer takes in pieces, in bytes. */
+  get maxUpload() {
+    return this.uploadsInPieces ? this.welcome.maxUpload || 0 : 0;
+  }
+
+  async _uploadStep(t, fields, re, timeoutMs) {
+    let r;
+    try {
+      r = await this._request(`upload.state:${fields.id}:${re}`, { t, ...fields }, timeoutMs);
+    } catch (err) {
+      const timeout = err?.message === 'Timed out';
+      throw Object.assign(new Error(timeout ? 'Your computer took too long to answer' : 'Not connected to your computer'), { code: timeout ? 'timeout' : 'offline' });
+    }
+    if (!r.ok) {
+      const dropped = r.error === 'disconnected';
+      throw Object.assign(new Error(dropped ? 'The connection to your computer dropped' : r.error || 'Your computer could not save the file'), { code: dropped ? 'offline' : r.code || 'error', ...(Number.isSafeInteger(r.offset) ? { offset: r.offset } : {}) });
+    }
+    return r;
+  }
+
+  /** Starts sending a file, or asks how much of it the computer has: `{ offset }`, and `{ path, uri }` once all of it is there. */
+  uploadBegin({ id, session, name, mime, size }) {
+    return this._uploadStep('upload.begin', { id, session, name, mime, size }, 'begin', 60000);
+  }
+
+  /** One piece of a file (base64 `data`) at `offset`: `{ offset }` after it, and `{ path, uri }` with the last one. */
+  uploadPiece(id, offset, data) {
+    // Generous: on a slow mobile connection a piece waits behind the ones sent before it.
+    return this._uploadStep('upload.piece', { id, offset, data }, offset, 120000);
+  }
+
+  /** Stops sending a file: the computer removes what arrived of it. */
+  uploadCancel(id) {
+    this.sendControl({ t: 'upload.cancel', id }).catch(() => {});
   }
 
   /** Whether the PC lets this device browse and download the files in its session folders. */

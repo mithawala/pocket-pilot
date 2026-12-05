@@ -3,8 +3,8 @@ import { Icon, Sheet, StatusPill, Spinner, toast } from './common.js';
 import { statusOf, ago, folderName, providerLabel, filePath, hostApp, hostLabel, S, has } from '../lib/format.js';
 import { mdPlain } from '../lib/markdown.js';
 import { ModelSheet, ModelOptionsSheet, modelChip, optionsChip, hasOptions } from './model-picker.js';
-import { AttachmentChips, GrowButton, ATTACH_ACCEPT } from './composer.js';
-import { MAX_UPLOAD, prepareFile, uploadFile, previewItems, pastedFiles, filesOnlyText } from '../lib/uploads.js';
+import { AttachmentChips, GrowButton } from './composer.js';
+import { prepareFile, uploadFile, previewItems, pastedFiles, filesOnlyText, tooLarge, maxUploadFor } from '../lib/uploads.js';
 
 function StatusIcon({ st, unread }) {
   if (st.key === 'running') return html`<span class="spinner" aria-label="Working"></span>`;
@@ -130,7 +130,7 @@ function FolderBrowser({ store, start, onPick, onClose }) {
   </${Sheet}>`;
 }
 
-function NewSession({ store, conn, open, onClose, onCreated, copilotHost = false }) {
+function NewSession({ store, conn, online = true, open, onClose, onCreated, copilotHost = false }) {
   const agents = store.agents();
   const [provider, setProvider] = useState(agents[0]?.provider || 'copilotcli');
   // The GitHub Copilot app keeps a scratch folder per chat without a project: not a place for new work.
@@ -156,6 +156,7 @@ function NewSession({ store, conn, open, onClose, onCreated, copilotHost = false
   const [modelOpen, setModelOpen] = useState(null);
   const [busy, setBusy] = useState(false);
   const [phase, setPhase] = useState('');
+  const stopping = useRef(null);
   const ta = useRef(null);
   const fileInput = useRef(null);
   const models = store.models(provider).filter((m) => m.policyState !== 'disabled');
@@ -168,13 +169,14 @@ function NewSession({ store, conn, open, onClose, onCreated, copilotHost = false
 
   async function addFiles(list) {
     for (const file of list) {
-      if (file.size > MAX_UPLOAD) {
-        toast(`${file.name} is larger than 20 MB`, 'err');
+      const why = tooLarge(file, conn);
+      if (why) {
+        toast(why, 'err');
         continue;
       }
       setAdding((n) => n + 1);
       try {
-        const f = await prepareFile(file);
+        const f = await prepareFile(file, { max: maxUploadFor(conn) });
         setFiles((a) => [...a, { name: f.name, file: f, items: previewItems(f) }]);
       } catch (err) {
         toast(`${file.name || 'That file'} could not be added: ${err.message}`, 'err');
@@ -216,6 +218,9 @@ function NewSession({ store, conn, open, onClose, onCreated, copilotHost = false
     setPhase('');
     const message = text.trim();
     const chosen = files;
+    // Closing the sheet while the files go stops them (the session is there already).
+    const stop = new AbortController();
+    stopping.current = stop;
     try {
       const uri = await store.createSession({
         provider,
@@ -227,12 +232,17 @@ function NewSession({ store, conn, open, onClose, onCreated, copilotHost = false
         config: copilotHost ? { mode, autoApprove: approve } : { mode, autoApprove: approve, isolation },
         // Uploaded once the session exists, so the PC saves them in its folder; then the first message carries them.
         prepare: chosen.length ? async (sessionUri) => {
-          setPhase(chosen.length === 1 ? 'Sending the file…' : `Sending ${chosen.length} files…`);
           const items = [];
-          for (const f of chosen) {
+          for (const [i, f] of chosen.entries()) {
+            const which = chosen.length > 1 ? `${i + 1} of ${chosen.length}` : 'the file';
+            setPhase(`Sending ${which}…`);
             try {
-              items.push(...(await uploadFile(conn, sessionUri, f.file)));
+              items.push(...(await uploadFile(conn, sessionUri, f.file, {
+                signal: stop.signal,
+                onProgress: (p) => setPhase(p.waiting ? 'Waiting for the connection…' : `Sending ${which}… ${f.file.size ? Math.floor((p.sent / f.file.size) * 100) : 100}%`),
+              })));
             } catch (err) {
+              if (err.code === 'cancelled') throw err;
               throw new Error(`${f.name} didn't reach your computer (${err.message})`);
             }
           }
@@ -252,17 +262,23 @@ function NewSession({ store, conn, open, onClose, onCreated, copilotHost = false
         setFiles([]);
         onClose();
         onCreated(err.sessionUri);
-        toast(`${err.message}. The session is open with your message in the chat box: attach the file again and send.`, 'err');
+        if (err.code === 'cancelled') toast('Stopped sending. The session is open with your message in the chat box: attach the files again when you want to send it.');
+        else toast(`${err.message}. The session is open with your message in the chat box: attach the file again and send.`, 'err');
       } else {
         toast(err.message, 'err');
       }
     } finally {
+      stopping.current = null;
       setBusy(false);
       setPhase('');
     }
   }
+  const close = () => {
+    stopping.current?.abort();
+    onClose();
+  };
   // Writing full screen, the sheet shows just the text (and its files); Done brings the rest back.
-  return html`<${Sheet} open=${open} onClose=${writing ? () => setWriting(false) : onClose} title=${writing ? 'What should the agent do?' : 'New session'} doneLabel=${writing ? 'Done' : 'Cancel'} full=${writing}>
+  return html`<${Sheet} open=${open} onClose=${writing ? () => setWriting(false) : close} title=${writing ? 'What should the agent do?' : 'New session'} doneLabel=${writing ? 'Done' : busy && files.length ? 'Stop' : 'Cancel'} full=${writing}>
     <div class="stack">
       ${agents.length > 1 && html`<div class="seg">${agents.map((a) => html`<button class=${provider === a.provider ? 'on' : ''} onClick=${() => { setProvider(a.provider); setModelSel(null); }}>${a.displayName}</button>`)}</div>`}
       <div class="field prompt-field"><label>What should the agent do?</label>
@@ -274,7 +290,7 @@ function NewSession({ store, conn, open, onClose, onCreated, copilotHost = false
         <div class="row attach-row">
           <button type="button" class="btn sm" onClick=${() => fileInput.current?.click()}><${Icon} name="clip" size="16" /> Add photos or files</button>
         </div>
-        <input ref=${fileInput} type="file" multiple class="hidden" accept=${ATTACH_ACCEPT} onChange=${(e) => { addFiles([...e.target.files]); e.target.value = ''; }} />
+        <input ref=${fileInput} type="file" multiple class="hidden" onChange=${(e) => { addFiles([...e.target.files]); e.target.value = ''; }} />
       </div>
       <div class="field"><label>Folder on your computer</label>
         ${allFolders.slice(0, 5).map((f) => html`<button class=${`list-item ${f === folder ? 'on' : ''}`} key=${f} onClick=${() => setFolder(f)}>
@@ -295,7 +311,8 @@ function NewSession({ store, conn, open, onClose, onCreated, copilotHost = false
       ${!copilotHost && html`<div class="field"><label>Where changes go</label>
         <div class="seg">${[['folder', 'This folder'], ['worktree', 'New worktree']].map(([v, l]) => html`<button class=${isolation === v ? 'on' : ''} onClick=${() => setIsolation(v)}>${l}</button>`)}</div>
       </div>`}
-      <button class="btn primary block" disabled=${busy || adding > 0 || !folder} onClick=${create}>${busy ? html`<${Spinner} /> ${phase || 'Starting…'}` : 'Start session'}</button>
+      <button class="btn primary block" disabled=${busy || adding > 0 || !folder || !online} onClick=${create}>${busy ? html`<${Spinner} /> ${phase || 'Starting…'}` : 'Start session'}</button>
+      ${!online && !busy && html`<p class="muted small">Not connected to your computer. Start the session once the connection is back.</p>`}
       ${copilotHost && html`<p class="muted small new-note"><${Icon} name="info" size="15" /><span>Runs on your computer in the background, with your GitHub Copilot sign-in, models, tools and plugins, like a Copilot CLI session. It doesn't open in the app window: follow and control it here.</span></p>`}
     </div>
     ${browse && html`<${FolderBrowser} store=${store} start=${folder || store.defaultDirectory} onPick=${setFolder} onClose=${() => setBrowse(false)} />`}
@@ -400,7 +417,7 @@ export function SessionsScreen({ app, host, store, conn, onOpen, onSettings, onS
       : html`<div class="bottom-bar">
       <button class="newbar" onClick=${onNew}><${Icon} name="plus" /><span>New session — describe a task…</span><span class="go"><${Icon} name="send" /></span></button>
     </div>`)}
-    ${store.online && canCreate && html`<${NewSession} store=${store} conn=${conn} open=${newOpen} onClose=${onNewClose} onCreated=${onOpen} copilotHost=${copilotHost} />`}
+    ${canCreate && html`<${NewSession} store=${store} conn=${conn} online=${store.online} open=${newOpen} onClose=${onNewClose} onCreated=${onOpen} copilotHost=${copilotHost} />`}
   </div>`;
 }
 

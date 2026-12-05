@@ -292,6 +292,30 @@ class DemoConnection extends EventTarget {
   async upload({ name }) {
     return { ok: true, path: `C:\\Users\\you\\code\\.pocket-pilot\\uploads\\${name}` };
   }
+  // Files in pieces, as with a computer: each piece takes a moment, so the chat box shows the progress.
+  get uploadsInPieces() {
+    return true;
+  }
+  get maxUpload() {
+    return 2 * 1000 ** 3;
+  }
+  async uploadBegin({ id, name, size }) {
+    (this._uploads ||= new Map()).set(id, { name, size, got: 0 });
+    if (!size) return this.uploadPiece(id, 0, '');
+    return { offset: 0 };
+  }
+  async uploadPiece(id, offset, data) {
+    await new Promise((r) => setTimeout(r, 150));
+    const u = this._uploads?.get(id);
+    if (!u) throw Object.assign(new Error('Stopped'), { code: 'unknown' });
+    u.got = offset + (data.length * 3) / 4 - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0);
+    if (u.got < u.size) return { offset: u.got };
+    const path = `C:\\Users\\you\\code\\.pocket-pilot\\uploads\\${u.name}`;
+    return { offset: u.got, path, uri: `file:///${path.replace(/\\/g, '/')}` };
+  }
+  uploadCancel(id) {
+    this._uploads?.delete(id);
+  }
   get canBrowseFiles() {
     return true;
   }
@@ -500,7 +524,16 @@ class DemoStore extends HostStore {
     this.snapshotSeq.set(chatUri, 0);
     this.kinds.set(chatUri, 'chat');
     this._emit('sessions');
-    const all = [...(attachments || []), ...((prepare && (await prepare(resource))) || [])];
+    let all = attachments || [];
+    if (prepare) {
+      // As on a computer (HostStore): a file that didn't go names the session, which is there already.
+      try {
+        all = [...all, ...((await prepare(resource)) || [])];
+      } catch (err) {
+        err.sessionUri = resource;
+        throw err;
+      }
+    }
     if (text || all.length) this.sendMessage(resource, { text: text || '', model, attachments: all });
     return resource;
   }

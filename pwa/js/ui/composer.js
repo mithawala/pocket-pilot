@@ -3,22 +3,33 @@ import { Icon, Sheet, toast, useEscape } from './common.js';
 import { ModelSheet, ModelOptionsSheet, modelSummary, modelChip, optionsChip, hasOptions } from './model-picker.js';
 import { haptic, providerLabel } from '../lib/format.js';
 import { isImageAttachment, splitAttachments } from '../lib/attachments.js';
-import { MAX_UPLOAD, prepareFile, uploadFile, pastedFiles, filesOnlyText } from '../lib/uploads.js';
+import { prepareFile, uploadFile, pastedFiles, filesOnlyText, tooLarge, maxUploadFor } from '../lib/uploads.js';
 import { Thumbs } from './viewer.js';
 
 const fine = () => window.matchMedia('(pointer: fine)').matches;
 
-/** What a file input offers: photos and the files an agent can read. */
-export const ATTACH_ACCEPT = 'image/*,.pdf,.txt,.md,.json,.csv,.log,.zip,.png,.jpg,.jpeg,.gif,.webp';
+/** How far a file on its way to the computer got: "34%", or that it waits. */
+function progressText(s) {
+  if (s.waiting) return 'waiting for connection';
+  if (s.sent === undefined) return 'waiting';
+  return s.size ? `${Math.floor((s.sent / s.size) * 100)}%` : '';
+}
 
-/** Files waiting to be sent, above the text: a picture's thumbnail (or a clip), the name, and Remove. */
-export function AttachmentChips({ list, read, onRemove, busy = 0, busyLabel = 'Uploading…' }) {
-  if (!list.length && !busy) return null;
+/**
+ * Files waiting to be sent, above the text: a picture's thumbnail (or a clip), the name, and Remove. Files
+ * still on their way to the computer (`sending`) show how far they got, and ✕ stops one.
+ */
+export function AttachmentChips({ list, read, onRemove, busy = 0, busyLabel = 'Uploading…', sending = [], onStop }) {
+  if (!list.length && !busy && !sending.length) return null;
   return html`<div class="att-row">
     ${list.map((a, i) => {
       const pic = a.items.find(isImageAttachment);
       return html`<span class=${`chip ${pic ? 'pic' : ''}`} key=${i}>${pic ? html`<${Thumbs} images=${[pic]} read=${read} size="xs" />` : html`<${Icon} name="clip" />`}<span>${a.name}</span><button onClick=${() => onRemove(i)} aria-label="Remove attachment"><${Icon} name="x" size="14" /></button></span>`;
     })}
+    ${sending.map((s) => html`<span class=${`chip sending ${s.waiting ? 'waiting' : ''}`} key=${`s${s.key}`}>
+      <span class="spinner"></span><span class="att-name">${s.name}</span><span class="pct">${progressText(s)}</span>
+      <button onClick=${() => onStop?.(s.key)} aria-label=${`Stop sending ${s.name}`}><${Icon} name="x" size="14" /></button>
+    </span>`)}
     ${busy > 0 && html`<span class="chip"><span class="spinner"></span>${busyLabel}</span>`}
   </div>`;
 }
@@ -244,7 +255,14 @@ export function Composer({ store, conn, sessionUri, session, chat, chatState, au
   const [text, setText] = useState(() => sessionStorage.getItem(draftKey) || '');
   const [attachments, setAttachments] = useState([]);
   const readImage = (u) => store.readImage(u);
-  const [uploading, setUploading] = useState(0);
+  // Files on their way to the computer, with how far they got (kept in a ref too: updates come fast).
+  const [sending, setSendingState] = useState([]);
+  const sendingRef = useRef([]);
+  const setSending = (fn) => {
+    sendingRef.current = fn(sendingRef.current);
+    setSendingState(sendingRef.current);
+  };
+  const jobSeq = useRef(0);
   const [sheet, setSheet] = useState(null);
   const [menu, setMenu] = useState(false);
   // Full screen, for a long message, and whether the text already runs over more than one line.
@@ -282,6 +300,11 @@ export function Composer({ store, conn, sessionUri, session, chat, chatState, au
     if (autoFocus && fine()) ta.current?.focus({ preventScroll: true });
   }, []);
 
+  // Leaving the chat stops what's still on its way (its attachments go with the chat box).
+  useEffect(() => () => {
+    for (const s of sendingRef.current) s.ctrl.abort();
+  }, []);
+
   const active = !!chatState?.activeTurn;
   const currentModel = chat ? store.modelFor(chat) : null;
   const models = store.models(session?.provider);
@@ -310,28 +333,50 @@ export function Composer({ store, conn, sessionUri, session, chat, chatState, au
     }
   };
 
+  /** Sends the files to the session's folder on the computer, one after the other, each with its progress. */
   async function addFiles(files) {
+    const jobs = [];
     for (const file of files) {
-      if (file.size > MAX_UPLOAD) {
-        toast(`${file.name} is larger than 20 MB`, 'err');
+      const why = tooLarge(file, conn);
+      if (why) {
+        toast(why, 'err');
         continue;
       }
-      setUploading((n) => n + 1);
+      jobs.push({ key: ++jobSeq.current, name: file.name || 'File', size: file.size, sent: undefined, waiting: false, ctrl: new AbortController(), file });
+    }
+    if (!jobs.length) return;
+    setSending((s) => [...s, ...jobs.map(({ file, ...job }) => job)]);
+    const update = (key, patch) => setSending((s) => s.map((x) => (x.key === key ? { ...x, ...patch } : x)));
+    for (const job of jobs) {
+      const { signal } = job.ctrl;
+      if (signal.aborted) continue;
       try {
-        const f = await prepareFile(file);
-        const items = await uploadFile(conn, sessionUri, f);
-        setAttachments((a) => [...a, { name: f.name, items, picture: f.picture }]);
+        const f = await prepareFile(job.file, { max: maxUploadFor(conn) });
+        if (signal.aborted) continue;
+        update(job.key, { name: f.name, size: f.size, sent: 0 });
+        const items = await uploadFile(conn, sessionUri, f, { signal, onProgress: (p) => update(job.key, { sent: p.sent, waiting: p.waiting }) });
+        if (!signal.aborted) setAttachments((a) => [...a, { name: f.name, items, picture: f.picture }]);
       } catch (err) {
-        toast(`Upload failed: ${err.message}`, 'err');
+        if (err.code !== 'cancelled' && !signal.aborted) toast(`${job.name} couldn't be sent: ${err.message}`, 'err');
       } finally {
-        setUploading((n) => n - 1);
+        setSending((s) => s.filter((x) => x.key !== job.key));
       }
     }
   }
 
+  const stopSending = (key) => {
+    sendingRef.current.find((s) => s.key === key)?.ctrl.abort();
+    setSending((s) => s.filter((x) => x.key !== key));
+  };
+
   /** how: 'send' (idle), 'steer' (default while working), 'queue' or 'stop'. */
   function send(how) {
     if (!text.trim() && !attachments.length) return;
+    // Enter on a computer, or the send menu: the files on their way must be there first.
+    if (sendingRef.current.length) {
+      toast(sendingRef.current.length === 1 ? 'Wait until your file is there: it is still on its way' : 'Wait until your files are there: they are still on their way');
+      return;
+    }
     const t = text.trim() || filesOnlyText(attachments.map((a) => !!a.picture));
     const atts = attachments.flatMap((a) => a.items);
     const mode = how || (active ? 'steer' : 'send');
@@ -370,7 +415,7 @@ export function Composer({ store, conn, sessionUri, session, chat, chatState, au
 
   // Ctrl+V / ⌘V of a screenshot or copied files attaches them; pasted text stays text.
   const onPaste = (e) => {
-    const files = pastedFiles(e.clipboardData, attachments.filter((a) => a.name.startsWith('Pasted image')).length);
+    const files = pastedFiles(e.clipboardData, [...attachments, ...sendingRef.current].filter((a) => a.name.startsWith('Pasted image')).length);
     if (!files) return;
     e.preventDefault();
     addFiles(files);
@@ -409,9 +454,9 @@ export function Composer({ store, conn, sessionUri, session, chat, chatState, au
     </div>`}
     <div class=${`composer ${dictation.listening ? 'listening' : ''} ${tall ? 'tall' : ''}`}>
       <${GrowButton} expanded=${expanded} onToggle=${toggleExpanded} />
-      <${AttachmentChips} list=${attachments} read=${readImage} onRemove=${(i) => setAttachments(attachments.filter((_, j) => j !== i))} busy=${uploading} />
+      <${AttachmentChips} list=${attachments} read=${readImage} onRemove=${(i) => setAttachments(attachments.filter((_, j) => j !== i))} sending=${sending} onStop=${stopSending} />
       <textarea ref=${ta} rows="1" placeholder=${placeholder} value=${text} onInput=${(e) => setText(e.target.value)} onKeyDown=${onKey} onPaste=${onPaste}></textarea>
-      <input ref=${fileInput} type="file" multiple class="hidden" accept=${ATTACH_ACCEPT} onChange=${(e) => { addFiles([...e.target.files]); e.target.value = ''; }} />
+      <input ref=${fileInput} type="file" multiple class="hidden" onChange=${(e) => { addFiles([...e.target.files]); e.target.value = ''; }} />
       <div class="cbar">
         <div class="left">
           <button class="pick icon" onClick=${() => fileInput.current?.click()} aria-label="Attach photo or file"><${Icon} name="clip" /></button>
@@ -422,15 +467,15 @@ export function Composer({ store, conn, sessionUri, session, chat, chatState, au
         ${active && html`<button class="stop" onClick=${() => { haptic(20); store.cancelTurn(chat); }} aria-label="Stop the agent"><${Icon} name="stop" /></button>`}
         ${active
           ? html`<div class="send-split">
-              <button class="send" disabled=${!hasText || uploading > 0} onClick=${() => send('steer')} aria-label="Steer with message"><${Icon} name="send" /></button>
-              <button class="send-more" disabled=${!hasText || uploading > 0} onClick=${() => setMenu(!menu)} aria-label="More send options" aria-expanded=${menu ? 'true' : 'false'}><${Icon} name="down" /></button>
+              <button class="send" disabled=${!hasText || sending.length > 0} onClick=${() => send('steer')} aria-label="Steer with message"><${Icon} name="send" /></button>
+              <button class="send-more" disabled=${!hasText || sending.length > 0} onClick=${() => setMenu(!menu)} aria-label="More send options" aria-expanded=${menu ? 'true' : 'false'}><${Icon} name="down" /></button>
               ${menu && html`<div class="send-menu" role="menu">
                 <button role="menuitem" onClick=${() => send('stop')}><${Icon} name="stop" /><span class="grow">Stop and Send</span></button>
                 <button role="menuitem" onClick=${() => send('queue')}><${Icon} name="plus" /><span class="grow">Add to Queue</span><kbd>Alt+Enter</kbd></button>
                 <button role="menuitem" class="on" onClick=${() => send('steer')}><${Icon} name="bolt" /><span class="grow">Steer with Message</span><kbd>Enter</kbd></button>
               </div>`}
             </div>`
-          : html`<button class="send" disabled=${!hasText || uploading > 0} onClick=${() => send()} aria-label="Send"><${Icon} name="send" /></button>`}
+          : html`<button class="send" disabled=${!hasText || sending.length > 0} onClick=${() => send()} aria-label="Send"><${Icon} name="send" /></button>`}
       </div>
     </div>
     ${(modeOpts.length > 0 || approveOpts.length > 0) && html`<div class="csub">

@@ -525,6 +525,10 @@ a.btn { text-decoration: none; }
 .pending-item .stuck .muted { flex: 1 1 180px; line-height: 1.4; }
 .pending-item .stuck .btn.sm { height: 28px; padding: 0 10px; }
 .chip.pic { padding-left: 7px; }
+/* A file on its way to the computer: its name gives way to how far it got. */
+.chip.sending .att-name { min-width: 0; }
+.chip.sending .pct { flex: none; overflow: visible; color: var(--muted); font-variant-numeric: tabular-nums; }
+.chip.sending.waiting .spinner { animation-duration: 2s; opacity: 0.6; }
 .pending-item.editing { border-color: var(--focus); }
 .pending-item .pe { flex: 1; min-width: 0; }
 /* The edit box fits in the list with its Save bar (about 60px). */

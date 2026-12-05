@@ -3,7 +3,6 @@ const vscode = require('vscode');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
-const { pathToFileURL } = require('url');
 const { RelayServer } = require('./core/relay');
 const { DeviceStore } = require('./core/store');
 const identityLib = require('./core/identity');
@@ -447,7 +446,7 @@ class PocketPilotService {
       isReadAllowed: (uri) => this._isReadAllowed(uri),
       linkedPathsFile: path.join(this.storageDir, 'linked-paths.json'),
       adjustSummary: (s) => this.monitor.adjustSummary(s),
-      saveUpload: (req) => this._saveUpload(req),
+      uploadFolder: (req) => this._uploadFolder(req),
       pwaDir: fs.existsSync(pwaDir) ? pwaDir : undefined,
       tunnelRedirect: () => (settings().pwaUrl && !this.pwaFallback ? settings().pwaUrl : null),
       log: (l, m) => this.logLine(l, m),
@@ -874,7 +873,8 @@ class PocketPilotService {
     });
   }
 
-  async _saveUpload({ session, name, data }) {
+  /** Where files sent from a device for a session go: its folder's uploads folder (setting), made if needed. */
+  _uploadFolder({ session }) {
     const base = this._sessionDir(session) || path.join(os.homedir(), 'Pocket Pilot');
     const rel = settings().uploadsFolder.replace(/^[\\/]+/, '');
     const folder = path.resolve(base, rel);
@@ -882,12 +882,7 @@ class PocketPilotService {
     fs.mkdirSync(folder, { recursive: true });
     const top = path.join(base, rel.split(/[\\/]/)[0]);
     if (top.endsWith('.pocket-pilot') && !fs.existsSync(path.join(top, '.gitignore'))) fs.writeFileSync(path.join(top, '.gitignore'), '*\n');
-    const safe = (name || 'upload').replace(/[^\w.\- ]+/g, '_').replace(/^\.+/, '').slice(0, 80) || 'upload';
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    const file = path.join(folder, `${stamp}-${safe}`);
-    fs.writeFileSync(file, data, { flag: 'wx' });
-    this.logLine('info', `Saved upload from device: ${file} (${data.length} bytes)`);
-    return { path: file, uri: pathToFileURL(file).href };
+    return folder;
   }
 
   /** Opens the app in this PC's browser with a one-time pairing link (you approve it like any device). */

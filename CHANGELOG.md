@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.11.0
+
+- **Send any file from your phone: songs, voice memos, videos and more.** The paper clip in the chat box (and **Add photos or files** in New session) used to offer only pictures, PDFs and a few text formats, so on an iPhone an MP3 or a video was greyed out. Now you can pick any file: from **Photo Library** (photos and videos), **Take Photo or Video**, or **Choose Files** (everything in the Files app).
+  - **Up to 2 GB, in pieces.** Before, a file went in one go and could be at most 20 MB, too small for most videos. Now a file goes in pieces, and the chat box shows how far each file got (`42%`). Several files go one after the other. Send waits until every file is there (Enter on a computer too).
+  - **Goes on after a dropped connection.** If the connection drops (or you switch apps and iOS pauses Pocket Pilot), the file waits for the connection and goes on where it stopped. A computer that restarted meanwhile gets it from the start. In New session the sheet stays open meanwhile, with your message and its files, and the session opens once they're there.
+  - **✕ stops a file** on its way, and your computer removes what arrived of it. So does leaving the chat, and removing the device on your computer. In New session, **Stop** stops the files and opens the new session with your message in its chat box.
+  - The file is saved in the session's folder (`.pocket-pilot/uploads`), as before. While it arrives it's a hidden `.part` file, and it gets its name only once all of it is there. If Pocket Pilot ends in the middle (the GitHub Copilot app closed the chat that runs it, say), what arrived is removed then, or the next time a file goes to that folder. The agent gets its path, so it can play, cut or convert it with its tools. Names in any language stay as they are (`Låt för kören.mp3`). Before, letters like å became `_`. Two files with the same name never overwrite each other, even when they arrive at the same moment.
+  - In the GitHub Copilot app, the agent also gets the file as an attachment. The app reads pictures and documents, and gives the agent only the path of audio, video and other binary files.
+  - With an older Pocket Pilot on your computer, files still go whole, up to 20 MB. A larger file says to update Pocket Pilot on your computer.
+- Tested:
+  - Live through Cloudflare: 12 MB arrived byte for byte in 3 seconds, with the connection cut at 4 MB and the file going on after the reconnect.
+  - Through the encrypted channel: an MP3 cut off mid-file arrived byte for byte, a stopped file and the files of a removed device left nothing behind, and an older app's whole file still arrives.
+  - On a simulated iPhone and in Edge: both pickers take any file, an MP3 and an MP4 show their progress one after the other, ✕ stops a file, and an older computer's limit is explained. In New session, a dropped connection keeps the sheet and its progress, and Stop opens the session with the message. On a computer, Enter waits for a file on its way.
+- **Updating:** sending files larger than 20 MB needs the new version on your computer. In VS Code, click **Update** in the Pocket Pilot panel, then **Restart Extensions** where VS Code asks. In the GitHub Copilot app, update the plugin on the Plugins page. The phone app updates itself, and picking any file works with every version.
+
 ## 0.10.0
 
 - **The pages your sessions run open on your phone.** When an agent starts a page on your computer and links to it in the chat (a dev server at `http://localhost:5173`, a review page at `http://127.0.0.1:5182`), tap the link. Your computer opens a private link to the page, which takes a few seconds the first time. Then tap **Open page**: the page opens in your browser and works as it does on your computer, with its own requests, uploads and live reload.

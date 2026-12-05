@@ -287,17 +287,14 @@ async function boot(log, cleanups) {
     }
   };
 
-  async function saveUpload({ session, name, data }) {
+  /** Where files sent from a device for a session go: `.pocket-pilot/uploads` in its folder, made if needed. */
+  function uploadFolder({ session }) {
     const base = host.sessions.get(session)?.cwd || path.join(os.homedir(), 'Pocket Pilot');
     const top = path.join(base, '.pocket-pilot');
     const folder = path.join(top, 'uploads');
     fs.mkdirSync(folder, { recursive: true });
     if (!fs.existsSync(path.join(top, '.gitignore'))) fs.writeFileSync(path.join(top, '.gitignore'), '*\n');
-    const safe = (name || 'upload').replace(/[^\w.\- ]+/g, '_').replace(/^\.+/, '').slice(0, 80) || 'upload';
-    const file = path.join(folder, `${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}-${safe}`);
-    fs.writeFileSync(file, data, { flag: 'wx' });
-    log('info', `Saved upload from device: ${file} (${data.length} bytes)`);
-    return { path: file, uri: pathToFileURL(file).href };
+    return folder;
   }
 
   /** A new device wants in (or a paired one wants to set up its passkey again): ask on the pairing page and in the session that showed the QR code. */
@@ -353,7 +350,7 @@ async function boot(log, cleanups) {
     isReadAllowed,
     linkedPathsFile: FILES.links,
     adjustSummary: (s) => (monitorRef.current ? monitorRef.current.adjustSummary(s) : s),
-    saveUpload,
+    uploadFolder,
     tunnelRedirect: () => PWA_URL,
     log,
   });
@@ -667,6 +664,8 @@ async function boot(log, cleanups) {
     phone.kill();
     // The pages' tunnels end with this process: a new hub ends any it couldn't (their pid files).
     previews?.killNow();
+    // And what arrived of files on their way (a new hub removes any left over, see IncomingFiles).
+    relay.incoming?.removePartsNow();
   };
   process.on('exit', onExit);
   const onSignal = () => {
