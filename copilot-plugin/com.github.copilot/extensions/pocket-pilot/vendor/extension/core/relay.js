@@ -15,7 +15,8 @@ const { loadSecureChannel, loadTotp } = require('./identity');
 const files = require('./files');
 const { IncomingFiles, MAX_UPLOAD } = require('./incoming');
 const { LinkedPaths, loadLinkParser } = require('./links');
-const { isInside } = require('./attachments');
+const { Places } = require('./places');
+const { isInside, isInFolder, realFolder } = require('./attachments');
 const { fileURLToPath, pathToFileURL } = require('url');
 
 const b64u = (b) => Buffer.from(b).toString('base64url');
@@ -34,7 +35,7 @@ const TOTP_LOCK_MAX_MS = 24 * 3600 * 1000;
 const ALLOWED_REQUESTS = new Set([
   'initialize', 'reconnect', 'ping', 'subscribe', 'listSessions', 'createSession', 'disposeSession',
   'createChat', 'fetchTurns', 'completions', 'resolveSessionConfig', 'sessionConfigCompletions',
-  'resourceList', 'resourceResolve', 'resourceRead',
+  'resourceList', 'resourceRead',
 ]);
 const ALLOWED_NOTIFICATIONS = new Set(['unsubscribe', 'dispatchAction']);
 
@@ -50,6 +51,15 @@ const FILE_ERRORS = {
   EPERM: ['os-denied', "Your computer doesn't allow reading this"],
   EBUSY: ['busy', 'This file is in use on your computer'],
   EISDIR: ['not-a-file', 'This is a folder'],
+  ENOTFILE: ['not-a-file', 'This is not a file'],
+};
+// Why a file request is refused (see _access).
+const NOT_ALLOWED = 'Only the files in your session folders, and the files and folders an agent links to, can be opened';
+const ACCESS_WHY = {
+  'not-allowed': NOT_ALLOWED,
+  'turned-off': `${NOT_ALLOWED}: browsing the rest of your computer is turned off in Pocket Pilot's settings`,
+  'too-much': "Your home folder, whole drives, and the folders that hold your apps' data and sign-ins can't be opened from your phone. Ask the agent to link the file itself.",
+  closed: "The folders that hold your apps' data and sign-ins (.ssh, AppData, Library…), the system's own folders and network shares can't be opened from your phone. If you need a file from one of them, ask the agent to link it",
 };
 
 const MIME = {
@@ -179,6 +189,14 @@ class RelayServer extends EventEmitter {
    * @param {(uri: string) => boolean} [o.isReadAllowed]
    * @param {string} [o.linkedPathsFile]  where to keep the files and folders agents linked (see LinkedPaths)
    * @param {string} [o.homeDir]  the home folder, which a link never opens (the user's, if not given)
+   * @param {() => boolean} [o.browseComputer]  whether devices may now go up from a session's folder to the
+   *   rest of this computer in Files, all but its closed places (see Places); not given: they may not
+   * @param {string[]} [o.closedPaths]  Pocket Pilot's own data, which a device never opens, whatever the way in
+   * @param {string[]} [o.appDataPaths]  more folders of apps' data (VS Code's), closed like AppData
+   * @param {string} [o.tmpDir]  the temp folder, which stays closed too (the user's, if not given)
+   * @param {() => string[]} [o.sessionFolders]  the session folders (local paths): a session's folder in a
+   *   closed place opens there, and one that holds a closed place doesn't open it
+   * @param {(uri: string) => boolean} [o.isAttachment]  a file pasted into a chat (it opens as it is)
    * @param {import('./preview').PreviewManager|null} [o.previews]  opens the pages the agent links to (none: not offered)
    * @param {() => number[]} [o.blockedPorts]  more ports on this computer that are never opened as pages
    * @param {(req: {deviceId: string, session: string, name: string, mime: string}) => Promise<string>|string} [o.uploadFolder]
@@ -212,6 +230,7 @@ class RelayServer extends EventEmitter {
       };
       this.links = new LinkedPaths({ parser: await loadLinkParser(), file: this.o.linkedPathsFile || null, covered, home: this.o.homeDir, log: this.log });
     }
+    if (this.o.isReadAllowed && !this.places) this.places = new Places({ home: this.o.homeDir, own: this.o.closedPaths || [], appData: this.o.appDataPaths || [], tmp: this.o.tmpDir });
     this.server = http.createServer((req, res) => this._http(req, res));
     this.server.on('upgrade', (req, socket, head) => this._upgrade(req, socket, head));
     this.server.on('clientError', (err, socket) => socket.destroy());
@@ -235,6 +254,11 @@ class RelayServer extends EventEmitter {
     this.server = null;
     this.links?.flush();
     await this.incoming?.closeAll();
+  }
+
+  /** Whether devices may now go up from a session's folder to the rest of this computer (o.browseComputer). */
+  browsable() {
+    return !!this.places && this.o.browseComputer?.() === true;
   }
 
   /** Active phone connections that completed authentication. */
@@ -568,8 +592,9 @@ class DeviceConnection extends EventEmitter {
       host: { id: o.identity.hostId, name: o.identity.name },
       passkey: !!fresh.passkey,
       factor: fresh.passkey ? 'passkey' : fresh.totp ? 'totp' : null,
-      // Browsing and downloading files (version of the `files` messages; 2: also what agents link to).
-      ...(o.isReadAllowed ? { files: 2 } : {}),
+      // Browsing and downloading files (version of the `files` messages; 2: also what agents link to; 3: a
+      // listing marks what is closed, and `browse` 1 lets the device go up to the rest of this computer).
+      ...(o.isReadAllowed ? { files: 3, browse: this.relay.browsable() ? 1 : 0 } : {}),
       // The device may ask to start the agent host again when it has stopped.
       ...(o.restartAgentHost ? { restartAgent: 1 } : {}),
       // Opening the pages that run on this computer (preview.js); 0: not with this tunnel.
@@ -917,9 +942,22 @@ class DeviceConnection extends EventEmitter {
         if (isRequest) this._sendAhp(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `"${msg.method}" is not allowed from Pocket Pilot` } }));
         return;
       }
-      if (msg.method === 'resourceRead' && !(this.relay.o.isReadAllowed && this.relay.o.isReadAllowed(msg.params?.uri))) {
-        this._sendAhp(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'Reading files outside your session folders is not allowed' } }));
+      if (msg.method === 'resourceRead' || msg.method === 'resourceList' || msg.method === 'createSession') {
+        // Answered once it's clear the device may (see _checkedRequest).
+        if (isRequest) this._checkedRequest(msg, text).catch((err) => this.log('warn', `Request ${msg.method} failed: ${err?.message || err}`));
         return;
+      }
+      // A folder added to a session or a chat would open as a session folder; the app never adds one.
+      if (msg.method === 'dispatchAction' && /^(session|chat)\/workingDirectory(Set|Replaced)$/.test(String(msg.params?.action?.type))) return;
+      // A message's attachments from a device: its own notes and pictures (what the app sends). Others name a
+      // place on this computer (a `resource`: any file for the agent to read, or a network share to contact).
+      const sent = msg.method === 'dispatchAction' && /^chat\/(turnStarted|pendingMessageSet)$/.test(String(msg.params?.action?.type)) ? msg.params.action.message : null;
+      if (Array.isArray(sent?.attachments)) {
+        const kept = sent.attachments.filter((a) => a?.type === 'simple' || a?.type === 'embeddedResource');
+        if (kept.length !== sent.attachments.length) {
+          sent.attachments = kept;
+          text = JSON.stringify(msg);
+        }
       }
       if (msg.method === 'dispatchAction' && msg.params?.action?.type === 'chat/toolCallComplete') {
         const action = deviceToolCallComplete(msg.params.action);
@@ -944,6 +982,11 @@ class DeviceConnection extends EventEmitter {
     if (msg.id !== undefined && msg.method === undefined) {
       this.loading.delete(msg.id);
       if (this.listIds.delete(msg.id)) text = this._adjustSummaries(msg, text);
+      const dir = this.listings?.get(msg.id);
+      if (dir !== undefined) {
+        this.listings.delete(msg.id);
+        text = this._withoutClosed(msg, dir, text);
+      }
     } else if (msg.method === 'auth/required') {
       // VS Code answers this itself (and may ask you to sign in on the PC); the phone has nothing to add.
       return;
@@ -1099,9 +1142,166 @@ class DeviceConnection extends EventEmitter {
   }
 
   /**
+   * What a device may open, for one request (Files, resourceRead, resourceList): what's in a session folder
+   * (but not a closed place the folder holds), a file pasted into a chat, what an agent linked (`links`),
+   * and with `browse` the rest of this computer but its closed places (see Places). Pocket Pilot's own
+   * data never opens. `refusal(q, r)` says why not (a key of ACCESS_WHY), judged first by the address `q`
+   * (`..` resolved, before anything looks at the disk), then by `r`, where it really is (or would be,
+   * `wouldBe`): an address may be another name for a closed place (a junction, a short name like
+   * C:\Users\ABC~1), and a link (shortcut) may lead anywhere.
+   */
+  _access({ browse = false, links = null } = {}) {
+    const { o, places } = this.relay;
+    const sessions = new Map();
+    const asked = (fn, q) => {
+      try {
+        return !!fn?.(pathToFileURL(q).href);
+      } catch {
+        return false;
+      }
+    };
+    const inSession = (q) => {
+      if (!sessions.has(q)) sessions.set(q, asked(o.isReadAllowed, q));
+      return sessions.get(q);
+    };
+    // A session's folder opens what's in it, but not a closed place it holds (the .ssh of a home folder),
+    // unless the session's folder is in that place itself (a chat's folder in ~/.copilot). What was pasted
+    // into a chat opens as it is.
+    const sessionOpens = (q, c = places.closedPlace(q)) => {
+      if (!inSession(q)) return false;
+      if (!c || path.dirname(c.top) === c.top || asked(o.isAttachment, q)) return true;
+      const folders = o.sessionFolders?.();
+      if (!Array.isArray(folders)) return !inSession(path.dirname(c.top));
+      return folders.some((d) => isInFolder(q, d) && (isInside(d, c.top) || isInside(realFolder(d), c.top)));
+    };
+    const realOf = (q) => fs.promises.realpath(q).catch(() => null);
+    const realLinks = new Map();
+    const realLinkOf = (l) => {
+      if (!realLinks.has(l)) realLinks.set(l, realOf(l));
+      return realLinks.get(l);
+    };
+    /** `inSessionHint`: `q` is known to be in a session folder (an entry of a session folder's list). */
+    const refusal = async (q, r = null, inSessionHint = false) => {
+      if (inSessionHint) sessions.set(q, true);
+      const c = places.closedPlace(q);
+      // Pocket Pilot's own data, and a stream of a file, never open, whatever the way in.
+      if (c && (c.why === 'own' || c.why === 'invalid')) return 'closed';
+      const open = browse && !c;
+      const link = links?.grantFor(q) || null;
+      let session;
+      const inSess = () => (session ??= sessionOpens(q, c));
+      if (!open && !link && !inSess()) {
+        if (browse || (c && inSession(q))) return 'closed';
+        return links?.blockedBy(q) ? 'too-much' : o.browseComputer ? 'turned-off' : 'not-allowed';
+      }
+      let realLink = link ? await realLinkOf(link) : null;
+      if (realLink && realLink !== link && (path.relative(link, q) === '' ? links.broad(realLink) : links.sensitive(realLink))) {
+        if (!open && !inSess()) return browse ? 'closed' : 'too-much';
+        // That link doesn't count; what else lets it open does.
+        realLink = null;
+      }
+      if (r && r !== q) {
+        const rc = places.closedPlace(r);
+        if (rc && (rc.why === 'own' || rc.why === 'invalid')) return 'closed';
+        if (!((browse && !rc) || links?.grantFor(r) || (realLink && isInside(r, realLink)) || sessionOpens(r, rc))) return rc && (browse || inSession(r)) ? 'closed' : 'not-allowed';
+      }
+      return null;
+    };
+    /** Where a path that isn't there would be: the nearest folder above it that is, really, and the rest. */
+    const wouldBe = async (q) => {
+      const rest = [];
+      for (let cur = q; ;) {
+        const up = path.dirname(cur);
+        if (up === cur) return null;
+        rest.unshift(path.basename(cur));
+        cur = up;
+        const r = await realOf(cur);
+        if (r) return path.join(r, ...rest);
+      }
+    };
+    return { refusal, realOf, wouldBe, inSession };
+  }
+
+  /**
+   * Requests that name a place on this computer, answered once it's clear the device may (the agent host
+   * answers them):
+   * - resourceRead: a file only where Files would open it from a session (it never opened links or the
+   *   rest of the computer);
+   * - resourceList (New session's folder browser): never a closed place, and without the closed places in
+   *   its answer;
+   * - createSession: never in a closed place (a session's folder there would open it).
+   * An address must be a plain path on this computer (no encoded `/`, which the agent host would read
+   * differently), and the agent host gets the very path that was checked.
+   */
+  async _checkedRequest(msg, text) {
+    const { o, places } = this.relay;
+    const deny = (message) => this._sendAhp(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message } }));
+    const NOT_SESSION = 'Reading files outside your session folders is not allowed';
+    const local = (uri) => {
+      try {
+        const p = fileURLToPath(String(uri));
+        return /^[a-zA-Z]:$/.test(p) ? `${p}\\` : p;
+      } catch {
+        return null;
+      }
+    };
+    // A folder by its address first (nothing is looked at for a network share), then where it really is: a
+    // mapped drive (Z: on a share) is fine, a junction into AppData is not. Its list is judged where it is.
+    const folderPlace = async (p) => {
+      if (places.closed(p)) return { closed: true };
+      const real = await fs.promises.realpath(p).catch(() => null);
+      const c = real && places.closedPlace(real);
+      if (c && c.why !== 'network') return { closed: true };
+      return { closed: false, base: c ? p : real || p };
+    };
+    const send = () => {
+      if (!this.ahp || this.revoked || this.state === 'closed') return;
+      this.ahp.send(text);
+    };
+    // Without read access, nothing is read (and nothing else is checked, as before).
+    if (msg.method === 'resourceRead' && !o.isReadAllowed) return deny(NOT_SESSION);
+    if (!places) return send();
+    if (msg.method === 'createSession') {
+      for (const uri of [].concat(msg.params?.workingDirectories || [])) {
+        const p = local(uri);
+        if (!p || /^file:\/\/[^/]/i.test(String(uri)) || (await folderPlace(p)).closed) return deny("New sessions can't start from your phone in the folders that hold your apps' data and sign-ins, the system's own folders or network shares. Start it on your computer, or pick another folder");
+      }
+      return send();
+    }
+    const p = local(msg.params?.uri);
+    if (msg.method === 'resourceRead') {
+      if (!p || !o.isReadAllowed?.(msg.params.uri)) return deny(NOT_SESSION);
+      const { refusal, realOf, wouldBe } = this._access();
+      const why = (await refusal(p)) || (await refusal(p, (await realOf(p)) || (await wouldBe(p))));
+      if (why) return deny(why === 'closed' ? ACCESS_WHY.closed : NOT_SESSION);
+    } else {
+      if (!p) return deny('Only folders on this computer can be listed');
+      const place = await folderPlace(p);
+      if (place.closed) return deny(ACCESS_WHY.closed);
+      (this.listings ||= new Map()).set(msg.id, place.base);
+      if (this.listings.size > 50) this.listings.delete(this.listings.keys().next().value);
+    }
+    msg.params.uri = pathToFileURL(p).href;
+    text = JSON.stringify(msg);
+    return send();
+  }
+
+  /** A folder's list from the agent host (resourceList) without the closed places in it (AppData…). */
+  _withoutClosed(msg, dir, text) {
+    const { places } = this.relay;
+    const entries = msg.result?.entries;
+    if (!places || !Array.isArray(entries)) return text;
+    const kept = entries.filter((e) => !places.closed(path.join(dir, String(e?.name ?? ''))));
+    if (kept.length === entries.length) return text;
+    msg.result.entries = kept;
+    return JSON.stringify(msg);
+  }
+
+  /**
    * Browsing and downloading files (`files` messages): `list` a folder, `stat` one entry, `read` a piece
-   * of a file, or find the `recent` files under a folder. Only inside the folders a device may read,
-   * like `resourceRead`. Answers with a `files.result` carrying the same id.
+   * of a file, or find the `recent` files under a folder. Only in the session folders, in what agents
+   * linked, and, when devices may go up from a session's folder, in the rest of this computer but its
+   * closed places (see _access). Answers with a `files.result` carrying the same id.
    */
   async _files(m) {
     const { o } = this.relay;
@@ -1117,47 +1317,49 @@ class DeviceConnection extends EventEmitter {
     } catch {
       return fail('invalid', 'Not a file on this computer');
     }
-    // Inside a session folder, or in what an agent linked in a chat (a file, or a folder and what's in it).
-    // Checked on the address as read (`..` resolved), not as sent, before anything looks at the disk.
-    const links = this.relay.links;
-    const inSession = (q) => {
-      try {
-        return !!o.isReadAllowed(pathToFileURL(q).href);
-      } catch {
-        return false;
-      }
-    };
-    const NOT_ALLOWED = 'Only the files in your session folders, and the files and folders an agent links to, can be opened';
-    const TOO_MUCH = "Your home folder, whole drives, and the folders that hold your apps' data and sign-ins can't be opened from your phone. Ask the agent to link the file itself.";
-    const session = inSession(p);
-    const link = session ? null : links?.grantFor(p) || null;
-    if (!session && !link) return fail('denied', links?.blockedBy(p) ? TOO_MUCH : NOT_ALLOWED);
-    // Where things really are must be allowed too: a linked address may be another name for a place a link
-    // never opens (a junction, a short name like C:\Users\ABC~1), and a link (shortcut) in a folder may lead
-    // anywhere. Looked up without holding anything else up.
-    const realOf = (q) => fs.promises.realpath(q).catch(() => null);
-    const realLink = link ? await realOf(link) : null;
-    if (realLink && realLink !== link && (path.relative(link, p) === '' ? links.broad(realLink) : links.sensitive(realLink))) return fail('denied', TOO_MUCH);
+    // A drive by itself (file:///c%3A) would be the folder Windows was last in on it: its top is meant.
+    if (/^[a-zA-Z]:$/.test(p)) p += '\\';
+    const { places } = this.relay;
+    const { refusal, realOf, wouldBe, inSession } = this._access({ browse: this.relay.browsable(), links: this.relay.links });
+    const byAddress = await refusal(p);
+    if (byAddress) return fail('denied', ACCESS_WHY[byAddress]);
     const real = await realOf(p);
-    if (real && real !== p && !inSession(real) && !links?.grantFor(real) && !(realLink && isInside(real, realLink))) return fail('denied', NOT_ALLOWED);
+    // A path that isn't there is judged where it would be: the answer mustn't tell what's in a closed place.
+    const byPlace = await refusal(p, real || (await wouldBe(p)));
+    if (byPlace) return fail('denied', ACCESS_WHY[byPlace]);
+    // From here on, the place itself, not another name for it.
+    const at = real || p;
+    const pInSession = inSession(p);
+    // In a listing, what can't be opened from here: each entry judged as if it were asked for (its address
+    // under the one asked for, and where it really is).
+    const closedHere = async (cr, isLink, name) => !!(await refusal(path.join(p, name), isLink ? await realOf(cr) : cr, pInSession));
     await this._fileSlot();
     if (this.state === 'closed') return this._fileDone();
     try {
       switch (m.op) {
         case 'list':
-          return await reply({ ok: true, ...(await files.listFolder(p)) });
+          return await reply({ ok: true, ...(await files.listFolder(at, { closed: closedHere })) });
         case 'stat':
-          return await reply({ ok: true, ...(await files.statPath(p)) });
+          return await reply({ ok: true, ...(await files.statPath(at)) });
         case 'recent': {
           const limit = Number.isInteger(m.limit) ? Math.min(200, Math.max(1, m.limit)) : 100;
-          return await reply({ ok: true, ...(await files.newestFiles(p, { limit })) });
+          // Only what the phone could open itself: nothing from a folder whose contents don't open with it
+          // (a linked .ssh or AppData), and never from a closed place other than the one the folder is in.
+          const probe = 'pocket-pilot-recent';
+          if (await refusal(path.join(p, probe), path.join(at, probe), pInSession)) return await reply({ ok: true, files: [], truncated: false, searched: 0 });
+          const rootTop = places.closedPlace(at)?.top ?? null;
+          const skip = (d) => {
+            const c = places.closedPlace(d);
+            return !!c && (c.why === 'own' || c.top !== rootTop);
+          };
+          return await reply({ ok: true, ...(await files.newestFiles(at, { limit, skip })) });
         }
         case 'read': {
           const offset = m.offset;
           const length = Number.isInteger(m.length) ? m.length : files.MAX_CHUNK;
           if (!Number.isSafeInteger(offset) || offset < 0 || length < 1) return await fail('invalid', 'Invalid range');
-          const r = await files.readPiece(p, offset, length);
-          if (offset === 0) this.log('info', `Device "${this.device?.name}" is downloading ${p} (${r.size} bytes)`);
+          const r = await files.readPiece(at, offset, length);
+          if (offset === 0) this.log('info', `Device "${this.device?.name}" is downloading ${at} (${r.size} bytes)`);
           return await reply({ ok: true, data: r.data.toString('base64'), size: r.size, mtime: r.mtime });
         }
         default:

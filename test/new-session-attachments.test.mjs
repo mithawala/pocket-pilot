@@ -239,10 +239,19 @@ test('uploads: the agent gets the path on the PC, and the model sees small pictu
     { type: 'simple', label: 'shot.jpg', modelRepresentation: `The user sent a file from their phone (Pocket Pilot). It is saved on this machine at: ${at}` },
     { type: 'embeddedResource', label: 'shot.jpg', data: 'AAAA', contentType: 'image/jpeg' },
   ]);
-  // The Copilot app plugin turns the note into a file attachment with this pattern (extension.mjs toPrompt).
-  const plugin = read('copilot-plugin', 'com.github.copilot', 'extensions', 'pocket-pilot', 'extension.mjs');
-  assert.ok(plugin.includes('/saved on this machine at: (.+)$/m'));
+  // The Copilot app plugin turns the note into a file attachment, only for a file it saved for the phone:
+  // the note is the phone's own text, and a file attached that way opens on the phone.
   assert.equal(/saved on this machine at: (.+)$/m.exec(items[0].modelRepresentation)[1], at);
+  const { phonePrompt } = await import('../copilot-plugin/com.github.copilot/extensions/pocket-pilot/lib/phone-prompt.mjs');
+  const dir = tempDir('pp-prompt-');
+  const saved = path.join(dir, '.pocket-pilot', 'uploads', '2026-01-01T10-00-00-shot.jpg');
+  fs.mkdirSync(path.dirname(saved), { recursive: true });
+  fs.writeFileSync(saved, 'jpg');
+  fs.writeFileSync(path.join(dir, 'id_ed25519'), 'KEY');
+  const note = (p) => attachmentItems({ ...pic, size: 3 * 1024 * 1024 }, p, 'phone')[0];
+  const prompt = phonePrompt('Look at this', [note(saved), note(path.join(dir, 'id_ed25519')), note(path.join(dir, '.pocket-pilot', 'uploads'))]);
+  assert.deepEqual(prompt.attachments, [{ type: 'file', path: saved, displayName: 'shot.jpg' }]);
+  assert.match(prompt.prompt, /^Look at this\n\n.*id_ed25519\n\n.*uploads$/s, 'any other path stays a note');
   assert.equal(attachmentItems({ ...pic, size: 3 * 1024 * 1024 }, at, 'phone').length, 1, 'a big picture is only saved');
   assert.equal(attachmentItems({ ...pic, name: 'a.pdf', mime: 'application/pdf', picture: false }, at, 'phone').length, 1);
   assert.match(attachmentItems(pic, at, 'other computer')[0].modelRepresentation, /from their other computer/);

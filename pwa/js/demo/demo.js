@@ -124,10 +124,74 @@ const toBase64 = (bytes) => {
   return btoa(s);
 };
 
+// The rest of the demo computer, above its projects (Files: up from a session's folder): each folder's
+// names, a * marking a place that stays closed (apps' data, the system's own folders), as a computer marks it.
+const DEMO_PC = {
+  '': ['Program Files', 'ProgramData*', 'Users', 'Windows*'],
+  'Program Files': [],
+  Users: ['Public', 'you'],
+  'Users/Public': [],
+  'Users/you': ['AppData*', 'code', 'Desktop', 'Documents', 'Downloads', 'Pictures'],
+  'Users/you/code': ['acme-web', 'infra'],
+  'Users/you/Desktop': [],
+  'Users/you/Documents': ['meeting-notes.md'],
+  'Users/you/Downloads': ['acme-logo.svg', 'release-checklist.md'],
+  'Users/you/Pictures': [],
+};
+const ACME_LOGO = '<svg xmlns="http://www.w3.org/2000/svg" width="480" height="240" viewBox="0 0 480 240" font-family="Segoe UI, -apple-system, sans-serif"><rect width="480" height="240" rx="24" fill="#0d1117"/><circle cx="120" cy="120" r="56" fill="#2f6feb"/><path d="M92 146l28-56 28 56z" fill="#fff"/><text x="200" y="138" font-size="54" font-weight="700" fill="#e6edf3">acme</text></svg>';
+const DEMO_PC_FILES = {
+  'Users/you/Documents/meeting-notes.md': { min: 60 * 30, bytes: async () => encode('# Planning, Tuesday\n\n- Dark mode ships in v2.3\n- Fix the flaky checkout test first\n- Node 24 upgrade next sprint\n') },
+  'Users/you/Downloads/acme-logo.svg': { min: 60 * 5, bytes: async () => encode(ACME_LOGO) },
+  'Users/you/Downloads/release-checklist.md': { min: 60 * 3, bytes: async () => encode('# Release checklist\n\n- [x] Release notes\n- [x] Screenshots\n- [ ] Launch film\n') },
+};
+const PC_CLOSED = "The folders that hold your apps' data and sign-ins (.ssh, AppData, Library…), the system's own folders and network shares can't be opened from your phone. If you need a file from one of them, ask the agent to link it";
+
+/** The demo computer's answers outside its projects (see DEMO_PC). */
+async function pcFiles(op, { uri, offset, length, limit }) {
+  let s = String(uri).replace(/\/+$/, '');
+  try {
+    s = decodeURIComponent(s);
+  } catch {
+    /* as written */
+  }
+  const m = /^file:\/\/\/c:(?:\/(.*))?$/i.exec(s);
+  if (!m) throw Object.assign(new Error('Only the files in your session folders, and the files and folders an agent links to, can be opened'), { code: 'denied' });
+  const rel = m[1] || '';
+  await new Promise((r) => setTimeout(r, 120));
+  const parts = rel ? rel.split('/') : [];
+  if (parts.some((name, i) => DEMO_PC[parts.slice(0, i).join('/')]?.includes(`${name}*`))) throw Object.assign(new Error(PC_CLOSED), { code: 'denied' });
+  const mtime = (min) => now - min * 60000;
+  const entry = async (p, name) => {
+    const f = DEMO_PC_FILES[p];
+    return f ? { name, type: 'file', size: (await f.bytes()).length, mtime: mtime(f.min) } : { name, type: 'directory', size: 0, mtime: mtime(60 * 24) };
+  };
+  if (DEMO_PC[rel]) {
+    if (op === 'stat') return { ok: true, type: 'directory', size: 0, mtime: mtime(60 * 24) };
+    if (op === 'list') {
+      const entries = await Promise.all(DEMO_PC[rel].map(async (n) => {
+        const name = n.replace(/\*$/, '');
+        return { ...(await entry(rel ? `${rel}/${name}` : name, name)), ...(n.endsWith('*') ? { closed: true } : {}) };
+      }));
+      return { ok: true, entries, truncated: false };
+    }
+    if (op === 'recent') {
+      const files = await Promise.all(Object.keys(DEMO_PC_FILES).filter((p) => !rel || p.startsWith(`${rel}/`)).map(async (p) => ({ path: rel ? p.slice(rel.length + 1) : p, ...(await entry(p, p.split('/').pop())) })));
+      return { ok: true, files: files.sort((a, b) => b.mtime - a.mtime).slice(0, limit), truncated: false };
+    }
+    throw Object.assign(new Error('This is a folder'), { code: 'not-a-file' });
+  }
+  const f = DEMO_PC_FILES[rel];
+  if (!f) throw Object.assign(new Error('This is no longer on your computer'), { code: 'not-found' });
+  const bytes = await f.bytes();
+  if (op === 'stat') return { ok: true, type: 'file', size: bytes.length, mtime: mtime(f.min) };
+  if (op === 'read') return { ok: true, data: toBase64(bytes.subarray(offset, offset + length)), size: bytes.length, mtime: mtime(f.min) };
+  throw Object.assign(new Error('This folder is no longer on your computer'), { code: 'not-found' });
+}
+
 /** The demo's answers to `files` requests (see HostConnection.files). */
 async function demoFiles(op, { uri, offset = 0, length = 0, limit = 100 } = {}) {
   const m = demoPath(uri);
-  if (!m) throw Object.assign(new Error('Only the files in your session folders, and the files and folders an agent links to, can be opened'), { code: 'denied' });
+  if (!m) return pcFiles(op, { uri, offset, length, limit });
   const rel = m[1] || '';
   const mtime = (min) => now - min * 60000;
   // Files the demo chats link to but Files doesn't list: some code, as before.
@@ -320,6 +384,12 @@ class DemoConnection extends EventTarget {
     return true;
   }
   get canOpenLinks() {
+    return true;
+  }
+  get browseSupport() {
+    return true;
+  }
+  get canBrowseComputer() {
     return true;
   }
   get previewSupport() {

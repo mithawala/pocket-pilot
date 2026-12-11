@@ -14,6 +14,7 @@ import { renderQrText } from './lib/qr.mjs';
 import { latestVersion, newer, updateInfo, updateText } from './lib/update.mjs';
 import { takeExpected } from './lib/phone-runtime.mjs';
 import { installSkill, COMMAND_DESCRIPTION } from './lib/skill.mjs';
+import { phonePrompt } from './lib/phone-prompt.mjs';
 
 const { joinSession } = sdk;
 const EXT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -429,22 +430,11 @@ async function switchModel(m) {
   await session.setModel(m.id, Object.keys(opts).length ? opts : undefined);
 }
 
-function toPrompt(prompt, attachments) {
-  const files = [];
-  const notes = [];
-  for (const a of attachments || []) {
-    const m = /saved on this machine at: (.+)$/m.exec(a?.modelRepresentation || '');
-    if (m && fs.existsSync(m[1].trim())) files.push({ type: 'file', path: m[1].trim(), displayName: a.label || path.basename(m[1].trim()) });
-    else if (a?.modelRepresentation) notes.push(a.modelRepresentation);
-  }
-  return { prompt: [prompt, ...notes].filter(Boolean).join('\n\n'), attachments: files };
-}
-
 async function runCommand({ op, params = {} }) {
   switch (op) {
     case 'send': {
       await switchModel(params.model).catch(() => {});
-      const { prompt, attachments } = toPrompt(params.prompt, params.attachments);
+      const { prompt, attachments } = phonePrompt(params.prompt, params.attachments);
       await session.send({ prompt, ...(attachments.length ? { attachments } : {}), ...(params.mode ? { mode: params.mode } : {}) });
       return true;
     }

@@ -6,7 +6,7 @@ import { normalizeCode } from '../core/totp.js';
 import { openSocket, SocketClosedError } from './socket.js';
 import { lookupHostUrl } from './rendezvous.js';
 
-export const APP_VERSION = '0.11.0';
+export const APP_VERSION = '0.12.0';
 // How long a typed authenticator code may still go along with a reconnect (codes last 30-90 seconds).
 const CODE_REUSE_MS = 75 * 1000;
 // A message over 64 MB (a very long chat) arrives with every string over 64 KB trimmed: tool output and
@@ -595,9 +595,20 @@ export class HostConnection extends EventTarget {
     return (this.welcome?.files || 0) >= 2;
   }
 
+  /** Whether the PC knows about going up from a session's folder to the rest of the computer (an older one doesn't). */
+  get browseSupport() {
+    return (this.welcome?.files || 0) >= 3;
+  }
+
+  /** Whether it lets this device do so (its settings): Files then goes up past the session's folder. */
+  get canBrowseComputer() {
+    return this.browseSupport && this.welcome?.browse === 1;
+  }
+
   /**
-   * Files in the PC's session folders (`files` messages): op `list`, `stat`, `read` or `recent`, with
-   * the file's `uri`. Rejects with the PC's reason and its `code` (`not-found`, `denied`, …).
+   * Files on the PC (`files` messages): op `list`, `stat`, `read` or `recent`, with the file's `uri`, in
+   * the session folders, what agents linked and, if allowed, the rest of the computer. Rejects with the
+   * PC's reason and its `code` (`not-found`, `denied`, …).
    */
   async files(op, params = {}, timeoutMs = 60000) {
     const id = `${Date.now()}-${++this._seq}`;

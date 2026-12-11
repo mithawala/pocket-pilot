@@ -2,7 +2,7 @@
   "name": "pocket-pilot",
   "displayName": "Pocket Pilot",
   "description": "Control your GitHub Copilot agent sessions in VS Code from your phone, tablet or another computer. Free, end-to-end encrypted, passkey-protected. No servers.",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "publisher": "mithawala",
   "author": {
     "name": "Asif Mithawala",
@@ -99,22 +99,26 @@
       "title": "Pocket Pilot",
       "properties": {
         "pocketPilot.autoStart": {
+          "scope": "machine",
           "type": "boolean",
           "default": true,
           "description": "Start remote access automatically when VS Code starts (only after you have started it once yourself)."
         },
         "pocketPilot.pwaUrl": {
+          "scope": "machine",
           "type": "string",
           "default": "https://mithawala.github.io/pocket-pilot/app/",
           "markdownDescription": "The Pocket Pilot app your devices open: pairing QR codes and links point here. Keep the default, the hosted app at `https://mithawala.github.io/pocket-pilot/app/`, unless you host the app yourself. (Empty: the relay serves the app through the tunnel, whose address changes, so an installed app and its keys would not survive a restart.)"
         },
         "pocketPilot.extraAllowedOrigins": {
+          "scope": "machine",
           "type": "array",
           "items": { "type": "string" },
           "default": [],
           "description": "Additional web origins allowed to connect (e.g. a self-hosted copy of the app)."
         },
         "pocketPilot.tunnel.mode": {
+          "scope": "machine",
           "type": "string",
           "enum": ["quick", "custom", "none"],
           "enumDescriptions": [
@@ -126,26 +130,31 @@
           "description": "How your devices reach this PC."
         },
         "pocketPilot.tunnel.customUrl": {
+          "scope": "machine",
           "type": "string",
           "default": "",
           "description": "Public HTTPS URL forwarding to the local Pocket Pilot port (tunnel mode 'custom')."
         },
         "pocketPilot.tunnel.cloudflaredPath": {
+          "scope": "machine",
           "type": "string",
           "default": "",
           "description": "Path to an existing cloudflared binary. Leave empty to use PATH or download the official release automatically."
         },
         "pocketPilot.port": {
+          "scope": "machine",
           "type": "number",
           "default": 0,
           "description": "Local port for the relay (0 = pick a free port). Needed for the 'custom' tunnel mode."
         },
         "pocketPilot.security.requireApproval": {
+          "scope": "machine",
           "type": "boolean",
           "default": true,
           "description": "Ask for confirmation in VS Code before a new device is paired."
         },
         "pocketPilot.security.passkey": {
+          "scope": "machine",
           "type": "string",
           "enum": ["required", "optional", "off"],
           "enumDescriptions": [
@@ -157,17 +166,20 @@
           "description": "How paired devices confirm it's you: a passkey or, if allowed, an authenticator app code."
         },
         "pocketPilot.security.authenticatorApp": {
+          "scope": "machine",
           "type": "boolean",
           "default": true,
           "markdownDescription": "Let devices use 6-digit codes from an authenticator app (Google Authenticator, Microsoft Authenticator, the Passwords app, 1Password…) instead of a passkey. Turn off to accept passkeys only. Devices already set up with an authenticator app then need to pair again."
         },
         "pocketPilot.security.passkeyGraceHours": {
+          "scope": "machine",
           "type": "number",
           "default": 12,
           "minimum": 0,
           "description": "How long a successful Face ID / fingerprint check stays valid before the device must verify again (0 = every connection)."
         },
         "pocketPilot.security.pairingCodeMinutes": {
+          "scope": "machine",
           "type": "number",
           "default": 10,
           "minimum": 1,
@@ -175,6 +187,7 @@
           "description": "How long a pairing QR code stays valid. Each code works only once."
         },
         "pocketPilot.rendezvous.enabled": {
+          "scope": "machine",
           "type": "boolean",
           "default": true,
           "description": "Keep this PC's current tunnel address in one secret GitHub gist on your account (encrypted, one small file per PC), so paired devices find it again after the address changes."
@@ -203,6 +216,17 @@
           "type": "string",
           "default": ".pocket-pilot/uploads",
           "description": "Folder (relative to the session's working folder) where files sent from your devices are saved."
+        },
+        "pocketPilot.files.browse": {
+          "scope": "machine",
+          "type": "string",
+          "enum": ["computer", "sessions"],
+          "enumDescriptions": [
+            "Devices can go up from a session's folder to the rest of this computer. The folders that hold your apps' data and sign-ins (.ssh, AppData, Library…), the system's own folders, the temp folders and network shares stay closed.",
+            "Only the session folders, and the files and folders agents link to in a chat."
+          ],
+          "default": "computer",
+          "markdownDescription": "Which files paired devices can browse and download (**Files** in a chat on the phone)."
         }
       }
     }

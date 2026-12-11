@@ -93,6 +93,41 @@ export function resolveUri(base, rel) {
   return uri;
 }
 
+const decodedPart = (s) => {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+};
+
+/**
+ * The folders from the top of `uri`'s drive (`C:`), network share (`\\server\share`) or computer (`/`)
+ * down to `uri` itself, each with its name and address.
+ */
+export function crumbsOf(uri) {
+  const s = String(uri || '').replace(/\/+$/, '');
+  let top;
+  let m = /^file:\/\/\/([a-zA-Z])(?::|%3[aA])(?=\/|$)/.exec(s);
+  if (m) top = { label: `${m[1].toUpperCase()}:`, at: m[0] };
+  else if ((m = /^file:\/\/([^/]+)\/([^/]+)/.exec(s))) top = { label: `\\\\${decodedPart(m[1])}\\${decodedPart(m[2])}`, at: m[0] };
+  else top = { label: '/', at: 'file://' };
+  // The top with its slash: file:///c%3A alone would be the folder Windows was last in on that drive.
+  const crumbs = [{ label: top.label, uri: `${top.at}/` }];
+  let at = top.at;
+  for (const part of s.slice(top.at.length).split('/').filter(Boolean)) {
+    at = `${at}/${part}`;
+    crumbs.push({ label: decodedPart(part), uri: at });
+  }
+  return crumbs;
+}
+
+/** The folder above `uri`, or null at the top of its drive, network share or computer. */
+export function parentUri(uri) {
+  const crumbs = crumbsOf(uri);
+  return crumbs.length > 1 ? crumbs[crumbs.length - 2].uri : null;
+}
+
 /** The last part of an address, decoded ("promo final.mp4"). */
 export function baseName(uri) {
   const last = String(uri || '').replace(/\/+$/, '').split('/').pop() || '';

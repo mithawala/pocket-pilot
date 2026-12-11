@@ -60,6 +60,7 @@ function settings() {
     notifyErrors: c.get('notifications.errors', true),
     skipWhileActive: c.get('notifications.skipWhileActive', true),
     uploadsFolder: String(c.get('uploads.folder', '.pocket-pilot/uploads') || '.pocket-pilot/uploads'),
+    filesBrowse: c.get('files.browse', 'computer') === 'sessions' ? 'sessions' : 'computer',
   };
 }
 
@@ -445,6 +446,13 @@ class PocketPilotService {
       welcomeExtras: (device) => ({ vapidPublicKey: this.vapid.publicKey, rendezvous: this._rendezvousFor(device), pwaUrl: settings().pwaUrl || null }),
       isReadAllowed: (uri) => this._isReadAllowed(uri),
       linkedPathsFile: path.join(this.storageDir, 'linked-paths.json'),
+      // Files: up from a session's folder to the rest of this PC (setting); never into Pocket Pilot's own data,
+      // and VS Code's is closed like other apps' data.
+      browseComputer: () => settings().filesBrowse === 'computer',
+      closedPaths: [this.storageDir],
+      appDataPaths: [this.userData],
+      sessionFolders: () => this._sessionFolders(),
+      isAttachment: (uri) => this._isAttachment(uri),
       adjustSummary: (s) => this.monitor.adjustSummary(s),
       uploadFolder: (req) => this._uploadFolder(req),
       pwaDir: fs.existsSync(pwaDir) ? pwaDir : undefined,
@@ -864,13 +872,28 @@ class PocketPilotService {
     }
     // Pictures and files pasted into a chat, so the phone can show them.
     if (isSessionAttachment(p, this.userData, this.monitor.sessions.keys())) return true;
-    return this.monitor.workingDirectories().some((d) => {
+    return this._sessionFolders().some((d) => isInFolder(p, d));
+  }
+
+  /** The session folders, as local paths. */
+  _sessionFolders() {
+    return this.monitor.workingDirectories().map((d) => {
       try {
-        return isInFolder(p, vscode.Uri.parse(d).fsPath);
+        return vscode.Uri.parse(d).fsPath;
       } catch {
-        return false;
+        return null;
       }
-    });
+    }).filter(Boolean);
+  }
+
+  /** Whether a file was pasted into a chat (VS Code keeps those in its own data). */
+  _isAttachment(uri) {
+    try {
+      const u = vscode.Uri.parse(String(uri));
+      return u.scheme === 'file' && isSessionAttachment(u.fsPath, this.userData, this.monitor.sessions.keys());
+    } catch {
+      return false;
+    }
   }
 
   /** Where files sent from a device for a session go: its folder's uploads folder (setting), made if needed. */

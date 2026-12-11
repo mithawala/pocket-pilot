@@ -3,8 +3,8 @@
 // through the share sheet: "Save Video" keeps a video in Photos, "Save to Files" keeps anything.
 import { html, useState, useEffect, useRef } from '../lib/ui.js';
 import { Icon, Sheet, Spinner, toast } from './common.js';
-import { fileKind, kindIcon, formatSize, fileTime, childUri, underUri, baseName, partsUnder, downloadFor, pictureAtt, saveFile, saveLabel, savesByShare, MAX_DOWNLOAD } from '../lib/files.js';
-import { filePath, folderName } from '../lib/format.js';
+import { fileKind, kindIcon, formatSize, fileTime, childUri, underUri, baseName, partsUnder, crumbsOf, parentUri, downloadFor, pictureAtt, saveFile, saveLabel, savesByShare, MAX_DOWNLOAD } from '../lib/files.js';
+import { filePath, folderName, hostApp } from '../lib/format.js';
 import { canonicalLanguage, highlightElement } from '../lib/highlight.js';
 import { openPictures } from './viewer.js';
 import { isIos } from '../lib/push.js';
@@ -14,9 +14,12 @@ const AUTO_PICTURE = 25 * 1024 * 1024;
 const AUTO_TEXT = 1024 * 1024;
 // Text shown on the page (a longer file is still downloaded whole).
 const TEXT_PREVIEW = 200000;
-// Windows' own files, which nobody wants to download.
-const JUNK = new Set(['desktop.ini', 'thumbs.db']);
-const visible = (e) => !e.name.startsWith('.') && !JUNK.has(e.name.toLowerCase());
+// Windows' own files, which nobody wants to download: in any folder, in a home folder (ntuser.dat…), and
+// at the top of a drive (the page file, and the closed $Recycle.Bin and the like).
+const JUNK = new Set(['desktop.ini', 'thumbs.db', 'pagefile.sys', 'hiberfil.sys', 'swapfile.sys', 'dumpstack.log', 'dumpstack.log.tmp']);
+const visible = (e) => !e.name.startsWith('.') && !JUNK.has(e.name.toLowerCase()) && !/^ntuser\./i.test(e.name) && !(e.closed && e.name.startsWith('$'));
+// What a tap on a closed folder (or file) says.
+const closedNote = (name) => `${name} stays closed on your phone: it holds apps' data, sign-ins or the system's own files. If you need a file from it, ask the agent to link that file.`;
 // The newest files of a folder, for a minute: switching between Recent and Folders doesn't search again.
 const RECENT_FOR_MS = 60000;
 const recentCache = new Map();
@@ -173,10 +176,12 @@ export function FileDetail({ conn, file, root, onBack, backLabel = 'Files', pict
 function FileRow({ entry, meta, onOpen }) {
   const folder = entry.type === 'directory';
   const kind = folder ? 'directory' : fileKind(entry.name);
-  return html`<button class="list-item file-row" onClick=${onOpen} disabled=${entry.type === 'other'}>
+  // A closed place still answers a tap, with why.
+  const closed = !!entry.closed;
+  return html`<button class=${`list-item file-row ${closed ? 'closed' : ''}`} onClick=${closed ? () => toast(closedNote(entry.name)) : onOpen} disabled=${entry.type === 'other'} aria-label=${closed ? `${entry.name}, closed` : undefined}>
     <${Icon} name=${kindIcon(kind)} />
     <span class="grow fr"><span class="fn">${entry.name}</span>${meta && html`<span class="fm">${meta}</span>`}</span>
-    ${folder && html`<${Icon} name="right" />`}
+    ${closed ? html`<span class="fr-lock"><${Icon} name="lock" /></span>` : folder && html`<${Icon} name="right" />`}
   </button>`;
 }
 
@@ -215,7 +220,11 @@ function RecentList({ conn, root, onFile, refresh }) {
 // Names as people sort them: "shot 2" before "shot 10".
 const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
 
-/** One folder: its folders, then its files, by name. */
+/**
+ * One folder: its folders, then its files, by name. Up goes to the folder above it, and past the session's
+ * folder (`root`) to the rest of the computer when the computer allows it: the path then starts at the top
+ * of the drive.
+ */
 function FolderList({ conn, root, dir, onDir, onFile, refresh }) {
   const [state, setState] = useState({ loading: true });
   useEffect(() => {
@@ -232,15 +241,35 @@ function FolderList({ conn, root, dir, onDir, onFile, refresh }) {
   }, [dir, refresh]);
   // Only what was listed for this folder: not the previous folder's list while this one loads.
   const current = state.dir === dir ? state : { loading: true };
-  const parts = partsUnder(root, dir) || [];
-  const pictures = (current.entries || []).filter((e) => e.type === 'file' && fileKind(e.name) === 'image').map((e) => ({ uri: childUri(dir, e.name), name: e.name, size: e.size, mtime: e.mtime }));
+  // null: outside the session's folder (above it, or next to it).
+  const parts = partsUnder(root, dir);
+  const crumbs = conn.canBrowseComputer || !parts
+    ? crumbsOf(dir)
+    : [folderName(root), ...parts].map((label, i) => ({ label, uri: underUri(root, parts.slice(0, i).join('/')) }));
+  const above = parentUri(dir);
+  const aboveName = above ? crumbsOf(dir).at(-2).label : '';
+  const up = () => {
+    if (parts?.length === 0 && !conn.canBrowseComputer) {
+      const app = hostApp(conn.record);
+      toast(conn.browseSupport
+        ? `Going up from this folder is turned off on your computer${app === 'VS Code' ? ': in VS Code, Settings › Pocket Pilot › Files: Browse' : ''}.`
+        : `Update Pocket Pilot on your computer to go up from this folder: in ${app}, click Update in the Pocket Pilot panel.`);
+      return;
+    }
+    onDir(above);
+  };
+  const pictures = (current.entries || []).filter((e) => e.type === 'file' && !e.closed && fileKind(e.name) === 'image').map((e) => ({ uri: childUri(dir, e.name), name: e.name, size: e.size, mtime: e.mtime }));
   return html`<div>
-    <div class="crumbs" aria-label="Folder">
-      ${[folderName(root), ...parts].map((p, i, all) => html`<span key=${i} class="crumb">
-        ${i > 0 && html`<span class="sep">/</span>`}
-        ${i === all.length - 1 ? html`<b>${p}</b>` : html`<button onClick=${() => onDir(underUri(root, parts.slice(0, i).join('/')))}>${p}</button>`}
-      </span>`)}
+    <div class="crumbs-row">
+      ${above && html`<button class="icon-btn up-btn" onClick=${up} aria-label=${`Up to ${aboveName}`} title=${`Up to ${aboveName}`}><${Icon} name="folder-up" /></button>`}
+      <div class="crumbs" aria-label="Folder">
+        ${crumbs.map((c, i) => html`<span key=${c.uri} class="crumb">
+          ${i > 0 && html`<span class="sep">›</span>`}
+          ${i === crumbs.length - 1 ? html`<b>${c.label}</b>` : html`<button onClick=${() => onDir(c.uri)}>${c.label}</button>`}
+        </span>`)}
+      </div>
     </div>
+    ${!parts && html`<button class="btn sm files-home" onClick=${() => onDir(root)}><${Icon} name="back" size="16" /> Back to ${folderName(root)}</button>`}
     ${current.loading && html`<div class="empty"><${Spinner} /></div>`}
     ${current.error && html`<div class="errpart">${fileError(current.error, conn)}</div>`}
     ${current.entries && !current.entries.length && html`<div class="empty">This folder is empty.</div>`}

@@ -211,14 +211,19 @@ export class CopilotAgentHost extends EventEmitter {
     return [...this.sessions.values()].map((e) => e.cwd).filter(Boolean);
   }
 
+  /** Whether a local file was attached to a message (a picture or file sent from a device, say). */
+  isAttachment(file) {
+    const key = fileKey(path.resolve(String(file)));
+    return [...this.sessions.values()].some((e) => e.translator?.files?.has(key));
+  }
+
   /**
    * Whether a paired device may read this local file: inside a session folder (by its address, or where
    * the folder really is when it's reached through a link), or attached to a message.
    */
   canRead(file) {
     const abs = path.resolve(String(file));
-    const key = fileKey(abs);
-    if ([...this.sessions.values()].some((e) => e.translator?.files?.has(key))) return true;
+    if (this.isAttachment(abs)) return true;
     return this.workingDirectories().some((d) => isInside(abs, path.resolve(d)) || isInside(abs, realDir(path.resolve(d))));
   }
 

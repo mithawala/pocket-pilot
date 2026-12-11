@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
-import { fileKind, mimeOf, formatSize, fileTime, childUri, underUri, baseName, partsUnder, Download, downloadFor, MAX_DOWNLOAD } from '../pwa/js/lib/files.js';
+import { execFileSync } from 'node:child_process';
+import { fileKind, mimeOf, formatSize, fileTime, childUri, underUri, baseName, partsUnder, crumbsOf, parentUri, Download, downloadFor, MAX_DOWNLOAD } from '../pwa/js/lib/files.js';
 
 const require = createRequire(import.meta.url);
 const files = require('../extension/core/files.js');
@@ -52,7 +53,37 @@ test('core: a folder is listed with types, sizes and times, and a piece of a fil
     assert.equal((await files.readPiece(path.join(dir, 'renders/promo.mp4'), 9000, 300)).data.length, 0, 'nothing past the end');
     await assert.rejects(files.readPiece(path.join(dir, 'renders'), 0, 10), (e) => ['EISDIR', 'EPERM', 'EACCES'].includes(e.code));
     assert.deepEqual(await files.statPath(path.join(dir, 'renders')), { type: 'directory', size: 0, mtime: (await files.statPath(path.join(dir, 'renders'))).mtime });
+    // What can't be opened from here is marked (the relay says which), links told apart.
+    const seen = [];
+    const marked = await files.listFolder(dir, { closed: async (p, isLink) => { seen.push(isLink); return path.basename(p) === 'renders'; } });
+    assert.deepEqual(marked.entries.filter((e) => e.closed).map((e) => e.name), ['renders']);
+    assert.equal(seen.length, marked.entries.length);
+    assert.ok(seen.every((isLink) => isLink === false));
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('core: on Windows, a link to a folder that can\'t be listed (My Documents, Application Data…) is left out, as in Explorer', { skip: process.platform !== 'win32' }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-files-core-'));
+  const old = path.join(dir, 'My Documents');
+  fs.mkdirSync(path.join(dir, 'Documents'));
+  fs.symlinkSync(path.join(dir, 'Documents'), old, 'junction');
+  fs.symlinkSync(path.join(dir, 'Documents'), path.join(dir, 'Docs'), 'junction');
+  // Like Windows' own: everyone is refused its list (on the link itself).
+  const acl = (...args) => execFileSync('icacls', [old, ...args, '/L'], { stdio: 'pipe' });
+  let denied = false;
+  try {
+    acl('/deny', '*S-1-1-0:(RD)');
+    denied = true;
+    const { entries } = await files.listFolder(dir);
+    assert.deepEqual(entries.map((e) => `${e.type}:${e.name}`).sort(), ['directory:Docs', 'directory:Documents'], 'a link that can be listed stays');
+  } catch (err) {
+    if (denied) throw err;
+    t.skip(`icacls: ${err.message}`);
+  } finally {
+    if (denied) acl('/remove:d', '*S-1-1-0');
+    fs.rmSync(old, { force: true });
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -84,6 +115,9 @@ test('core: the newest files, newest first, without hidden, dependency or linked
     assert.ok(!home.files.some((f) => /^(AppData|Library)\//.test(f.path)), 'no app storage');
     assert.ok(home.files.some((f) => f.path === 'code/library/util.js'), 'a project\'s own library folder is searched');
     assert.ok((await files.newestFiles(dir, { home: os.tmpdir() })).files.some((f) => f.path === 'Library/Caches/x.db'), 'Library is only skipped in a home folder');
+    // Nor the folders the relay names (the closed places, when the folder is above them).
+    const skipped = await files.newestFiles(dir, { skip: (p) => path.basename(p) === 'renders' });
+    assert.ok(skipped.files.length && !skipped.files.some((f) => f.path.startsWith('renders/')), skipped.files.map((f) => f.path).join());
     // A link to elsewhere is not followed (no loops, nothing outside the folder).
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-files-out-'));
     fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret');
@@ -131,6 +165,25 @@ test('phone: what a file is, its size and time, and its address', () => {
   assert.deepEqual(partsUnder(root, root), []);
   assert.deepEqual(partsUnder('file:///C:/Users/you/code/acme-web', `${root}/x`), ['x'], 'C: and c%3A are the same folder');
   assert.equal(partsUnder(root, 'file:///c%3A/Users/you/code/acme-web-2/x'), null, 'a folder with a longer name is not inside');
+});
+
+test('phone: the folders from the top of a drive down to a folder, and the one above it', () => {
+  const uri = 'file:///c%3A/Users/you/My%20Files';
+  assert.deepEqual(crumbsOf(uri), [
+    { label: 'C:', uri: 'file:///c%3A/' },
+    { label: 'Users', uri: 'file:///c%3A/Users' },
+    { label: 'you', uri: 'file:///c%3A/Users/you' },
+    { label: 'My Files', uri },
+  ]);
+  assert.equal(parentUri(`${uri}/`), 'file:///c%3A/Users/you');
+  assert.equal(parentUri('file:///c%3A/Users'), 'file:///c%3A/', 'the top of the drive, with its slash');
+  assert.equal(parentUri('file:///c%3A/'), null);
+  assert.equal(parentUri('file:///C:/x'), 'file:///C:/');
+  assert.deepEqual(crumbsOf('file:///home/me').map((c) => [c.label, c.uri]), [['/', 'file:///'], ['home', 'file:///home'], ['me', 'file:///home/me']]);
+  assert.equal(parentUri('file:///'), null);
+  assert.deepEqual(crumbsOf('file://server/share/team/x').map((c) => c.label), ['\\\\server\\share', 'team', 'x']);
+  assert.equal(parentUri('file://server/share/team'), 'file://server/share/');
+  assert.equal(parentUri('file://server/share/'), null);
 });
 
 /** A PC answering `files` requests for one file, with a choice of delays and failures. */
@@ -275,6 +328,17 @@ test('demo: Files shows a small project, newest first, and downloads from it', a
     assert.equal((await conn.files('list', { uri: underUri(root, 'src/settings') })).entries.map((e) => e.name).join(), 'ThemeToggle.tsx', 'not listed');
     await assert.rejects(conn.files('list', { uri: 'file:///c%3A/Windows' }), (e) => e.code === 'denied');
     await assert.rejects(conn.files('stat', { uri: underUri(root, 'nope') }), (e) => e.code === 'not-found');
+    // Up from a project: the rest of the demo computer, with its closed places.
+    assert.equal(conn.canBrowseComputer, true);
+    assert.deepEqual((await conn.files('list', { uri: 'file:///c%3A/Users/you/code' })).entries.map((e) => e.name), ['acme-web', 'infra']);
+    const you = await conn.files('list', { uri: 'file:///c%3A/Users/you' });
+    assert.deepEqual(you.entries.filter((e) => e.closed).map((e) => e.name), ['AppData']);
+    assert.deepEqual((await conn.files('list', { uri: 'file:///c%3A/' })).entries.filter((e) => e.closed).map((e) => e.name), ['ProgramData', 'Windows']);
+    await assert.rejects(conn.files('list', { uri: 'file:///c%3A/Users/you/AppData/Local' }), (e) => e.code === 'denied' && /apps' data/.test(e.message));
+    const logo = new Download(conn, 'file:///c%3A/Users/you/Downloads/acme-logo.svg');
+    logo.start();
+    assert.equal(await settle(logo), 'done');
+    assert.match(await logo.blob.text(), /^<svg/);
   } finally {
     store.dispose();
   }

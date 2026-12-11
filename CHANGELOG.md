@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.12.0
+
+- **Go up from a session's folder to the rest of your computer.** In **Files → Folders**, the path now starts at the top of the drive (`C: › Users › you › Downloads › Repositories`), and the folder with the arrow next to it goes up a folder. Tap any folder in the path to jump there. Agents often save things outside the session's folder, in your Downloads or another project, and those now open like the session's folder: browse them, see a picture or a video, download and save. **Back to …** takes you back to the session's folder.
+  - **Some places stay closed, whatever the way in:**
+    - the folders that hold your apps' data and sign-ins: `.ssh`, `.aws`, `.copilot` and every other hidden file and folder right in a home folder, plus `AppData`, `Library` and `snap`, in your home folder and in other accounts';
+    - the system's own folders and the temp folders: `Windows`, `ProgramData`, `Windows.old`, `$Recycle.Bin`, `/System`, `/etc`, `/tmp`…;
+    - Pocket Pilot's and VS Code's own data;
+    - network shares, which your computer never even looks at.
+
+    They show with a lock, and a tap says why. A file in one of them still opens if the agent links to it in the chat, except Pocket Pilot's own data, which never opens. A link to one of these folders opens its list, not what's in it: **Recent** shows nothing from it either. Before, Recent listed the names of the files in it.
+  - **A session's folder doesn't open them either.** Before, a session whose folder was your home folder opened everything in it, `.ssh` and `AppData` included. Now those stay closed there too. A session's folder inside one of them (a chat's own folder in `.copilot`) still opens, also while another session runs in your home folder.
+  - **The same rules for the requests the agent host answers.** These are the pictures and files the chat shows from your computer, and the folder browser in **New session**. Both keep out of the closed places, and the folder browser no longer lists them. Pictures pasted into a chat still show. A new session from your phone can't start in a closed place, and the phone can't add a folder to a session. The computer passes on only addresses it has checked, and refuses ones written to be read differently, like an encoded `/`. A request the app never makes (`resourceResolve`) is now refused. In the Copilot app plugin, a message from the phone attaches only files the phone actually sent. Before, the note that says where such a file was saved could name any file on the computer, which then opened on the phone. A message from the phone now carries only its own notes and pictures: an attachment that names a file or a network share on the computer is dropped.
+  - **Checked on your computer, for every request, also where a path really leads.** A shortcut or junction into a closed folder, Windows' short names (`C:\Users\ABC~1`) and other names for a folder lead nowhere they shouldn't. **Recent** never looks inside the closed places either.
+  - Windows' old names in a home folder (`My Documents`, `Application Data`, `Start Menu`…) can't be listed (Windows refuses), so Files leaves them out, as Explorer does.
+  - **On by default, and you can turn it off.** Your phone could already ask the agent to read any file. Browsing just makes it easier. To keep your devices to the session folders (and what agents link to), set **Pocket Pilot › Files: Browse** (`pocketPilot.files.browse`) to `sessions` in VS Code. In the Copilot app plugin, set `"files": "sessions"` under `settings` in `~/.pocket-pilot/copilot/state.json`. Up then says it's turned off.
+- **Security: a folder you open can no longer change Pocket Pilot's security settings.** These settings now come only from your user settings:
+  - the app address (`pwaUrl`) and the extra origins;
+  - the tunnel, its address, the port and the path to `cloudflared`;
+  - the passkey and approval settings;
+  - auto-start, auto-reconnect and Files: Browse.
+
+  Before, a repo's `.vscode/settings.json` could set them, even in Restricted Mode. A repo could point the pairing QR code at another app, or have Pocket Pilot start a program of its choice as `cloudflared`. VS Code now ignores them in workspace settings, and Settings Sync no longer copies them between computers. The notification settings and the uploads folder can still be set per folder.
+- Tested:
+  - Through the encrypted channel:
+    - going up opens the folders above a session's folder, its neighbours and their files;
+    - apps' data, sign-ins (another account's too), the temp folder and Pocket Pilot's own data stay closed, also through junctions that lead into them;
+    - asking for a file that isn't there, behind such a junction, doesn't tell whether it exists;
+    - through another name for an open folder (a junction to the home folder), its listing still locks what's closed, and Recent stays out of the closed places;
+    - a file the agent links to through such a junction still opens;
+    - a link to an app-data folder lists it, but nothing in it opens and Recent shows nothing from it;
+    - Pocket Pilot's own data stays closed, even when the agent links to it;
+    - a session in the home folder opens it, but not its `.ssh` or `AppData`, and a chat's folder in `.copilot` still opens next to it;
+    - the agent host's file requests keep to the same rules: a closed file isn't read, even through a junction or with an encoded `/`; the New session folder browser leaves out `AppData` and `.ssh`; a picture pasted into a chat still shows;
+    - a new session from the phone can't start in `.ssh` (also not through a junction), and a folder a device tries to add to a session isn't added;
+    - in the Copilot app plugin, a message's note attaches a file the phone sent, but not a file it merely names; and a message keeps its notes and pictures but drops an attachment that names a file or a network share;
+    - a session's own folder inside one of them still opens;
+    - Recent skips them;
+    - a network share is never looked at;
+    - turning it off takes effect right away.
+  - The rules, for Windows, a Mac and Linux, including `Windows.old`, Ubuntu's `~/snap` and home folders in `/var/home` (Fedora Silverblue).
+  - On this PC, read-only: in the home folder, only `AppData` shows locked, and `.ssh`, `.copilot`, the temp folder (also by its short name), VS Code's settings and `Application Data` are refused. At `C:\`, `Windows`, `ProgramData`, `Recovery` and `System Volume Information` show locked.
+  - On Windows: a drive by itself (`C:`) is its top folder, `Windows` shows locked, and a link that can't be listed (like `My Documents`) is left out.
+  - On a simulated iPhone and in Edge (the demo): the whole path, Up, a locked `AppData` that says why, a picture in Downloads, the top of the drive without Up, and Back. With an older computer or browsing turned off, the path starts at the session's folder and Up there says why.
+- **Updating:** going up needs the new version on your computer. In VS Code, click **Update** in the Pocket Pilot panel, then **Restart Extensions** where VS Code asks. In the GitHub Copilot app, update the plugin on the Plugins page. The phone app updates itself; with an older computer, Up says to update it.
+
 ## 0.11.0
 
 - **Send any file from your phone: songs, voice memos, videos and more.** The paper clip in the chat box (and **Add photos or files** in New session) used to offer only pictures, PDFs and a few text formats, so on an iPhone an MP3 or a video was greyed out. Now you can pick any file: from **Photo Library** (photos and videos), **Take Photo or Video**, or **Choose Files** (everything in the Files app).

@@ -49,6 +49,9 @@ function startFakeAgentHost() {
       // Left unanswered (a very large chat the host never finishes sending).
       if (m.id !== undefined && state.hang?.(m)) return;
       const reply = (result) => c.send(JSON.stringify({ jsonrpc: '2.0', id: m.id, result }));
+      // An answer a test gives (resourceList, say).
+      const answer = m.id !== undefined ? state.answer?.(m) : undefined;
+      if (answer !== undefined) return reply(answer);
       if (m.method === 'initialize') {
         reply({
           protocolVersion: '0.9.0',
@@ -156,7 +159,17 @@ function waitEvent(target, type, pred = () => true, timeoutMs = 10000) {
 }
 
 test('pair, approve, passkey, relay AHP through the allowlist without touching the agent host sign-in', async () => {
-  const env = await setupRelay();
+  // A session folder (not made: reading what isn't there goes to the agent host all the same).
+  const allowed = path.join(fs.realpathSync.native(os.tmpdir()), 'pp-relay-allowed');
+  const inAllowed = (uri) => {
+    try {
+      const rel = path.relative(allowed, fileURLToPath(String(uri)));
+      return !rel.startsWith('..') && !path.isAbsolute(rel);
+    } catch {
+      return false;
+    }
+  };
+  const env = await setupRelay({ relayOptions: { isReadAllowed: inAllowed } });
   const wa = softWebAuthn('http://localhost:5173');
   let conn;
   try {
@@ -192,7 +205,7 @@ test('pair, approve, passkey, relay AHP through the allowlist without touching t
     await assert.rejects(client.request('resourceWrite', { channel: 'ahp-root://', uri: 'file:///etc/x', data: 'x' }), /not allowed/);
     await assert.rejects(client.request('authenticate', { channel: 'ahp-root://', resource: 'x', token: 'stolen' }), /not allowed/);
     await assert.rejects(client.request('resourceRead', { channel: 'ahp-root://', uri: 'file:///c:/secret.txt' }), /not allowed/);
-    await client.request('resourceRead', { channel: 'ahp-root://', uri: 'file:///allowed/readme.md' });
+    await client.request('resourceRead', { channel: 'ahp-root://', uri: pathToFileURL(path.join(allowed, 'readme.md')).href });
     assert.ok(!env.fake.state.received.some((m) => m.method === 'resourceWrite'));
     assert.equal(env.fake.state.received.filter((m) => m.method === 'authenticate').length, 0);
 
@@ -769,9 +782,16 @@ test('files: a PC without read access says so in its welcome and refuses file re
     conn = new HostConnection(record, { webauthn: {} });
     const ready = waitEvent(conn, 'ready');
     conn.start();
-    await ready;
+    const { transport } = await ready;
     assert.equal(conn.canBrowseFiles, false);
     await assert.rejects(conn.files('list', { uri: pathToFileURL(os.tmpdir()).href }), (e) => e.code === 'unsupported');
+    // Nor through the agent host.
+    const client = new AhpClient(transport, { requestTimeoutMs: 10000 });
+    client.connect();
+    await client.initialize({ clientId: 'phone-noread', protocolVersions: ['0.9.0'], initialSubscriptions: [] });
+    await assert.rejects(client.request('resourceRead', { channel: 'ahp-root://', uri: pathToFileURL(path.join(os.tmpdir(), 'x.txt')).href }), /not allowed/);
+    assert.ok(!env.fake.state.received.some((m) => m.method === 'resourceRead'));
+    await client.shutdown().catch(() => {});
   } finally {
     conn?.stop();
     await env.cleanup();
@@ -977,6 +997,183 @@ test('links: a network share opens only as a session folder, and is not looked a
     assert.deepEqual(looked, []);
   } finally {
     fs.promises.realpath = realpath;
+    conn.stop();
+    await env.cleanup();
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test('files: going up from a session folder opens the rest of the computer, but never its closed places, however they are reached', async () => {
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pp-up-')));
+  const home = path.join(base, 'me');
+  const work = path.join(home, 'code', 'web');
+  const chat = path.join(home, '.copilot', 'chats', 'c1');
+  const put = (rel, data = 'x') => {
+    const p = path.join(base, ...rel.split('/'));
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, data);
+  };
+  put('me/code/web/README.md', '# web');
+  put('me/.copilot/chats/c1/plan.md', '# plan');
+  put('me/Downloads/highlights/1-leaderboard.png', crypto.randomBytes(1000));
+  put('me/Downloads/report.md', '# Report');
+  put('me/.ssh/id_ed25519', 'KEY');
+  put('me/.gitconfig', '[user]');
+  put('me/AppData/Local/Acme/token.txt', 'token');
+  put('me/AppData/Roaming/Code/agentSessionData/s1/attachments/Pasted Image.png', 'png');
+  put('other/AppData/Roaming/x.txt', 'x');
+  put('tmp/scratch.txt', 'scratch');
+  put('pp-data/devices.json', '{}');
+  // Other names for closed places: shortcuts (junctions) in Downloads, and to the home folder and the one above it.
+  const shortcuts = [['me/Downloads/appdata-link', 'me/AppData'], ['me/Downloads/keys', 'me/.ssh'], ['me/Downloads/home-link', 'me'], ['me/Downloads/base-link', '']];
+  for (const [l, target] of shortcuts) fs.symlinkSync(path.join(base, ...target.split('/')), path.join(base, ...l.split('/')), 'junction');
+  let browse = true;
+  let sessionFolders = [work, chat];
+  const { env, conn, transport } = await linkedRelay({
+    relayOptions: {
+      isReadAllowed: (uri) => sessionFolders.some((f) => onlyIn(f)(uri)) || /\/attachments\//.test(uri),
+      isAttachment: (uri) => /\/attachments\//.test(uri),
+      sessionFolders: () => sessionFolders,
+      homeDir: home, tmpDir: path.join(base, 'tmp'), closedPaths: [path.join(base, 'pp-data')], browseComputer: () => browse,
+    },
+  });
+  const at = (rel = '') => pathToFileURL(path.join(base, ...rel.split('/').filter(Boolean))).href;
+  const listed = async (rel) => (await conn.files('list', { uri: at(rel) })).entries.map((e) => `${e.name}${e.closed ? ' (closed)' : ''}`).sort();
+  const closed = (e) => e.code === 'denied' && /apps' data and sign-ins/.test(e.message);
+  const realpath = fs.promises.realpath;
+  try {
+    assert.equal(conn.canBrowseComputer, true, 'the computer says so in its welcome');
+    assert.deepEqual(await listed('me/code'), ['web']);
+    assert.deepEqual(await listed('me'), ['.copilot (closed)', '.gitconfig (closed)', '.ssh (closed)', 'AppData (closed)', 'Downloads', 'code']);
+    assert.deepEqual(await listed('me/Downloads'), ['appdata-link (closed)', 'base-link', 'highlights', 'home-link', 'keys (closed)', 'report.md']);
+    assert.deepEqual(await listed(''), ['me', 'other', 'pp-data (closed)', 'tmp (closed)']);
+    const piece = await conn.files('read', { uri: at('me/Downloads/report.md'), offset: 0, length: 100 });
+    assert.equal(Buffer.from(piece.data, 'base64').toString(), '# Report');
+    // Closed: apps' data and sign-ins (another account's too), the temp folder and Pocket Pilot's own data.
+    for (const rel of ['me/.ssh/id_ed25519', 'me/.gitconfig', 'me/.copilot', 'me/AppData', 'me/AppData/Local/Acme/token.txt', 'other/AppData/Roaming/x.txt', 'tmp/scratch.txt', 'pp-data/devices.json']) {
+      await assert.rejects(conn.files('stat', { uri: at(rel) }), closed, rel);
+    }
+    // ... nor through another name for them.
+    await assert.rejects(conn.files('list', { uri: at('me/Downloads/appdata-link') }), closed);
+    await assert.rejects(conn.files('read', { uri: at('me/Downloads/keys/id_ed25519'), offset: 0, length: 10 }), closed);
+    // ... nor whether something is there.
+    await assert.rejects(conn.files('stat', { uri: at('me/Downloads/appdata-link/Local/no-such-app') }), closed);
+    // Another name for an open folder: what's in it is judged where it really is.
+    assert.deepEqual(await listed('me/Downloads/home-link'), await listed('me'));
+    const viaAlias = (await conn.files('recent', { uri: at('me/Downloads/base-link') })).files.map((f) => f.path);
+    assert.ok(viaAlias.includes('me/Downloads/report.md') && !viaAlias.some((p) => /scratch|devices/.test(p)), viaAlias.join());
+    // What the agent links still opens, also where it really is in a closed place (through a shortcut).
+    const { pathToUri } = await import('../pwa/js/core/links.js');
+    env.relay.links.scanText(`[token](${pathToUri(path.join(base, 'me', 'Downloads', 'appdata-link', 'Local', 'Acme', 'token.txt'))})`);
+    const token = await conn.files('read', { uri: at('me/Downloads/appdata-link/Local/Acme/token.txt'), offset: 0, length: 10 });
+    assert.equal(Buffer.from(token.data, 'base64').toString(), 'token');
+    // A link to an app-data folder opens its list, not what's in it: Recent has nothing from it either.
+    env.relay.links.scanText(`[local](${pathToUri(path.join(base, 'me', 'AppData', 'Local'))})`);
+    assert.deepEqual(await listed('me/AppData/Local'), ['Acme (closed)']);
+    assert.deepEqual((await conn.files('recent', { uri: at('me/AppData/Local') })).files, []);
+    // Pocket Pilot's own data never opens, not even through an agent's link.
+    env.relay.links.scanText(`[data](${pathToUri(path.join(base, 'pp-data'))}) [devices](${pathToUri(path.join(base, 'pp-data', 'devices.json'))})`);
+    await assert.rejects(conn.files('read', { uri: at('pp-data/devices.json'), offset: 0, length: 10 }), closed);
+    await assert.rejects(conn.files('list', { uri: at('pp-data') }), closed);
+    // A session's own folder in one of them still opens.
+    assert.deepEqual(await listed('me/.copilot/chats/c1'), ['plan.md']);
+    // Recent never looks into them.
+    const recent = (await conn.files('recent', { uri: at() })).files.map((f) => f.path);
+    assert.ok(recent.includes('me/Downloads/report.md'), recent.join());
+    assert.ok(!recent.some((p) => /token|id_ed25519|gitconfig|scratch|devices|plan/.test(p)), recent.join());
+    // A network share is never looked at.
+    const looked = [];
+    fs.promises.realpath = (p, ...rest) => {
+      looked.push(String(p));
+      return realpath(p, ...rest);
+    };
+    await assert.rejects(conn.files('stat', { uri: 'file://pp-nohost.invalid/share/x.txt' }), (e) => e.code === (process.platform === 'win32' ? 'denied' : 'invalid'));
+    assert.deepEqual(looked, []);
+    fs.promises.realpath = realpath;
+    // Turned off on the computer: the session folders again, and the phone is told why.
+    browse = false;
+    await assert.rejects(conn.files('list', { uri: at('me') }), (e) => e.code === 'denied' && /turned off/.test(e.message));
+    assert.deepEqual(await listed('me/code/web'), ['README.md']);
+    // A session in the home folder opens it, but not the closed places in it.
+    sessionFolders = [home];
+    assert.deepEqual(await listed('me'), ['.copilot (closed)', '.gitconfig (closed)', '.ssh (closed)', 'AppData (closed)', 'Downloads', 'code']);
+    await assert.rejects(conn.files('read', { uri: at('me/.ssh/id_ed25519'), offset: 0, length: 10 }), closed);
+    assert.equal((await conn.files('stat', { uri: at('me/Downloads/report.md') })).type, 'file');
+    // ... while a session's folder inside one of them (a chat's, in .copilot) still opens.
+    sessionFolders = [home, chat];
+    assert.deepEqual(await listed('me/.copilot/chats/c1'), ['plan.md']);
+    await assert.rejects(conn.files('stat', { uri: at('me/.ssh/id_ed25519') }), closed);
+    // The agent host's own file requests keep to the same rules.
+    const client = new AhpClient(transport, { requestTimeoutMs: 10000 });
+    client.connect();
+    await client.initialize({ clientId: 'phone-up', protocolVersions: ['0.9.0'], initialSubscriptions: [] });
+    const ask = (method, rel) => client.request(method, { channel: 'ahp-root://', uri: at(rel) });
+    const closedRpc = (e) => /apps' data and sign-ins/.test(e.message);
+    await assert.rejects(ask('resourceRead', 'me/.ssh/id_ed25519'), closedRpc);
+    await assert.rejects(ask('resourceRead', 'me/Downloads/keys/id_ed25519'), closedRpc);
+    await ask('resourceRead', 'me/Downloads/report.md');
+    await ask('resourceRead', 'me/.copilot/chats/c1/plan.md');
+    // A picture pasted into a chat, which VS Code keeps in its own data, still shows.
+    await ask('resourceRead', 'me/AppData/Roaming/Code/agentSessionData/s1/attachments/Pasted Image.png');
+    env.fake.state.answer = (m) => (m.method === 'resourceList' ? { entries: ['AppData', '.ssh', 'Downloads', 'code'].map((name) => ({ name, type: 'directory' })) } : undefined);
+    assert.deepEqual((await ask('resourceList', 'me')).entries.map((e) => e.name), ['Downloads', 'code'], 'New session\'s folder browser leaves out the closed places');
+    await assert.rejects(ask('resourceList', 'me/AppData'), closedRpc);
+    await assert.rejects(ask('resourceList', 'me/Downloads/appdata-link'), closedRpc);
+    await assert.rejects(ask('resourceResolve', 'me/.ssh/id_ed25519'), /not allowed/);
+    const sent = env.fake.state.received.filter((m) => /^resource/.test(m.method)).map((m) => `${m.method} ${path.relative(base, fileURLToPath(m.params.uri))}`);
+    assert.deepEqual(sent, ['resourceRead me\\Downloads\\report.md', 'resourceRead me\\.copilot\\chats\\c1\\plan.md', 'resourceRead me\\AppData\\Roaming\\Code\\agentSessionData\\s1\\attachments\\Pasted Image.png', 'resourceList me'].map((s) => s.replace(/\\/g, path.sep)), 'only those reach the agent host');
+    // An encoded / (which the agent host would read as a real one) is refused, never passed on.
+    const raw = (rel) => `${pathToFileURL(base).href}/${rel}`;
+    await assert.rejects(client.request('resourceRead', { channel: 'ahp-root://', uri: raw('me/.ssh%2Fid_ed25519') }), /not allowed/);
+    await assert.rejects(client.request('resourceList', { channel: 'ahp-root://', uri: raw('me/AppData%2FRoaming') }), /Only folders on this computer/);
+    // New sessions don't start in a closed place, and a device can't add a folder to a session.
+    await assert.rejects(client.request('createSession', { channel: 'copilotcli:/x1', provider: 'copilotcli', workingDirectories: [at('me/.ssh')] }), /New sessions can't start/);
+    await assert.rejects(client.request('createSession', { channel: 'copilotcli:/x1', provider: 'copilotcli', workingDirectories: [at('me/Downloads/appdata-link')] }), /New sessions can't start/);
+    await client.request('createSession', { channel: 'copilotcli:/x2', provider: 'copilotcli', workingDirectories: [at('me/Downloads')] });
+    client.dispatch('copilotcli:/x2', { type: 'session/workingDirectorySet', directory: at('me/.ssh') });
+    await client.request('listSessions', { channel: 'ahp-root://' });
+    const later = env.fake.state.received;
+    assert.equal(later.filter((m) => /^resource/.test(m.method)).length, sent.length, 'nothing more was read or listed');
+    assert.deepEqual(later.filter((m) => m.method === 'createSession').map((m) => m.params.channel), ['copilotcli:/x2']);
+    assert.ok(!later.some((m) => m.method === 'dispatchAction' && /workingDirectory/.test(m.params?.action?.type)), 'the folder was not added');
+    // A message keeps the device's own notes and pictures, never a file or a share it names.
+    client.dispatch('ahp-chat:/x2', {
+      type: 'chat/turnStarted', turnId: 'tx', startedAt: new Date().toISOString(),
+      message: {
+        text: 'hi', origin: { kind: 'user' }, attachments: [
+          { type: 'simple', label: 'note', modelRepresentation: 'a note' },
+          { type: 'embeddedResource', label: 'pic', data: 'AAAA', contentType: 'image/png' },
+          { type: 'resource', uri: at('me/.ssh/id_ed25519'), label: 'key' },
+          { type: 'resource', uri: 'file://pp-nohost.invalid/share/x', label: 'share' },
+        ],
+      },
+    });
+    await client.request('listSessions', { channel: 'ahp-root://' });
+    const turn = env.fake.state.received.find((m) => m.method === 'dispatchAction' && m.params?.action?.turnId === 'tx');
+    assert.deepEqual(turn.params.action.message.attachments.map((a) => a.type), ['simple', 'embeddedResource']);
+    await client.shutdown().catch(() => {});
+  } finally {
+    fs.promises.realpath = realpath;
+    conn.stop();
+    await env.cleanup();
+    for (const [l] of shortcuts) fs.rmSync(path.join(base, ...l.split('/')), { force: true });
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('files: a drive by itself is its top folder, where Windows stays closed and its old names are left out', { skip: process.platform !== 'win32' }, async () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-links-work-'));
+  const { env, conn } = await linkedRelay({ relayOptions: { isReadAllowed: onlyIn(work), browseComputer: () => true } });
+  try {
+    const letter = (process.env.SystemDrive || 'C:')[0].toLowerCase();
+    const top = await conn.files('list', { uri: `file:///${letter}%3A/` });
+    const bare = await conn.files('list', { uri: `file:///${letter}%3A` });
+    assert.deepEqual(bare.entries.map((e) => e.name).sort(), top.entries.map((e) => e.name).sort(), 'not the folder Windows was last in on that drive');
+    const byName = Object.fromEntries(top.entries.map((e) => [e.name.toLowerCase(), e]));
+    assert.equal(byName.windows?.closed, true);
+    assert.equal(byName.users?.closed, undefined);
+    assert.equal(byName['documents and settings'], undefined, 'Windows\' old name for Users can\'t be listed, so it is left out');
+  } finally {
     conn.stop();
     await env.cleanup();
     fs.rmSync(work, { recursive: true, force: true });

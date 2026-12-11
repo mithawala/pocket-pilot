@@ -13,7 +13,7 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { FILES, ensureHome, readJson, writeJson, newToken, serve, Rpc, takeLock, touchLock, releaseLock, connect, hubAlive } from './ipc.mjs';
+import { FILES, HOME, ensureHome, readJson, writeJson, newToken, serve, Rpc, takeLock, touchLock, releaseLock, connect, hubAlive } from './ipc.mjs';
 import { CopilotAgentHost } from './agent-host.mjs';
 import { pairingPage } from './pairing-page.mjs';
 import { renderQrSvg } from './qr.mjs';
@@ -349,6 +349,18 @@ async function boot(log, cleanups) {
     welcomeExtras: (device) => ({ vapidPublicKey: vapid.publicKey, rendezvous: rendezvousFor(device), pwaUrl: PWA_URL, hostKind: 'copilot', canCreateSessions: true }),
     isReadAllowed,
     linkedPathsFile: FILES.links,
+    // Files: up from a session's folder to the rest of this PC, unless the settings say `"files": "sessions"`;
+    // never into Pocket Pilot's own data.
+    browseComputer: () => settings().files !== 'sessions',
+    closedPaths: [HOME],
+    sessionFolders: () => host.workingDirectories().map((d) => path.resolve(d)),
+    isAttachment: (uri) => {
+      try {
+        return host.isAttachment(fileURLToPath(String(uri)));
+      } catch {
+        return false;
+      }
+    },
     adjustSummary: (s) => (monitorRef.current ? monitorRef.current.adjustSummary(s) : s),
     uploadFolder,
     tunnelRedirect: () => PWA_URL,
