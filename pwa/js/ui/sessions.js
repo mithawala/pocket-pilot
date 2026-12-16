@@ -29,7 +29,7 @@ export function projectOf(s) {
   return { key: uri || `provider:${s.provider}`, uri, name: s.project?.displayName || folderName(uri) || providerLabel(s.provider) };
 }
 
-function SessionRow({ s, onOpen, selected, selectedChat = null, inFolder }) {
+function SessionRow({ s, onOpen, selected, selectedChat = null, inFolder, forking = false }) {
   const st = statusOf(s.status);
   const unread = !has(s.status, S.IsRead);
   const activity = s.activity ? mdPlain(s.activity, 100) : '';
@@ -50,7 +50,11 @@ function SessionRow({ s, onOpen, selected, selectedChat = null, inFolder }) {
       <span class="l2">${bits.map((b, i) => html`${i ? ' · ' : ''}${b}`)}</span>
     </span>
   </button>
-  ${forks.map((c) => html`<${ForkRow} key=${c.resource} c=${c} selected=${selected && selectedChat === c.resource} onOpen=${() => onOpen(s.resource, c.resource)} />`)}`;
+  ${forks.map((c) => html`<${ForkRow} key=${c.resource} c=${c} selected=${selected && selectedChat === c.resource} onOpen=${() => onOpen(s.resource, c.resource)} />`)}
+  ${forking && html`<div class="srow fork is-running pending" role="status">
+    <span class="si"><span class="spinner" aria-hidden="true"></span></span>
+    <span class="sb"><span class="l1"><span class="ttl">Forking…</span></span><span class="l2">Your computer is copying the conversation</span></span>
+  </div>`}`;
 }
 
 /** A fork of a session, under it in the list: its title and what it's doing. */
@@ -88,7 +92,7 @@ function readPref(key, fallback) {
   }
 }
 
-function FolderGroup({ g, closed, onToggle, onOpen, selected, selectedChat }) {
+function FolderGroup({ g, closed, onToggle, onOpen, selected, selectedChat, forks }) {
   return html`<div class="fgroup">
     <button class=${`fhead ${closed ? 'closed' : ''}`} aria-expanded=${!closed} onClick=${onToggle} title=${g.uri ? filePath(g.uri) : g.name}>
       <span class="chev"><${Icon} name="down" /></span>
@@ -98,7 +102,7 @@ function FolderGroup({ g, closed, onToggle, onOpen, selected, selectedChat }) {
       ${g.running > 0 && html`<span class="fbadge is-running" title=${`${g.running} working`}><span class="spinner"></span>${g.running}</span>`}
       <span class="fcount">${g.items.length}</span>
     </button>
-    ${!closed && g.items.map((s) => html`<${SessionRow} key=${s.resource} s=${s} onOpen=${onOpen} selected=${s.resource === selected} selectedChat=${selectedChat} inFolder=${true} />`)}
+    ${!closed && g.items.map((s) => html`<${SessionRow} key=${s.resource} s=${s} onOpen=${onOpen} selected=${s.resource === selected} selectedChat=${selectedChat} inFolder=${true} forking=${!!forks?.has(s.resource)} />`)}
   </div>`;
 }
 
@@ -421,9 +425,9 @@ export function SessionsScreen({ app, host, store, conn, onOpen, onSettings, onS
           ${!store.sessionsLoaded && online && html`<div class="empty"><${Spinner} lg />${store.slowSessions && html`<p>${copilotHost ? 'The GitHub Copilot app' : 'VS Code'} is taking a while to list your sessions. Still asking…</p>`}</div>`}
           ${groups.map(([title, items]) => items.length > 0 && html`<div key=${title}>
             <div class="group-title">${title}</div>
-            ${items.map((s) => html`<${SessionRow} key=${s.resource} s=${s} onOpen=${onOpen} selected=${s.resource === selected} selectedChat=${selectedChat} />`)}
+            ${items.map((s) => html`<${SessionRow} key=${s.resource} s=${s} onOpen=${onOpen} selected=${s.resource === selected} selectedChat=${selectedChat} forking=${store.forks.has(s.resource)} />`)}
           </div>`)}
-          ${folders.map((g) => html`<${FolderGroup} key=${g.key} g=${g} closed=${!q && collapsed.has(g.key)} onToggle=${() => toggleFolder(g.key)} onOpen=${onOpen} selected=${selected} selectedChat=${selectedChat} />`)}
+          ${folders.map((g) => html`<${FolderGroup} key=${g.key} g=${g} closed=${!q && collapsed.has(g.key)} onToggle=${() => toggleFolder(g.key)} onOpen=${onOpen} selected=${selected} selectedChat=${selectedChat} forks=${store.forks} />`)}
           ${store.sessionsLoaded && !filtered.length && html`<div class="empty">${q ? 'No matching sessions.' : copilotHost ? `No open chats yet. Chats you use in the GitHub Copilot app or CLI on this computer show up here${canCreate ? ', or start one below.' : '.'}` : 'No sessions yet. Start one below.'}</div>`}
         </div>
       </div>

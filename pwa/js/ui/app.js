@@ -469,6 +469,23 @@ export function App({ app }) {
       app.openFromNotification(route.hostId, route.uri, route.chat);
     }
   }, [route.name, route.uri, route.chat]);
+  // A fork that is ready (or wasn't made) while its session isn't open says so here; an open session's
+  // screen opens it instead.
+  const activeStore = app.active?.store;
+  useEffect(() => {
+    if (!activeStore) return undefined;
+    const onFork = (e) => queueMicrotask(() => {
+      const d = e.detail;
+      if (d.handled) return;
+      d.handled = true;
+      const title = activeStore.sessions.get(d.sessionUri)?.title || 'a session';
+      const kept = activeStore.forkDrafts.get(d.sessionUri);
+      if (d.error) toast(`“${title}”: ${d.error.message}${kept?.text?.trim() || kept?.files?.length ? ' What you wrote for the fork is kept in ⋯ → Fork conversation.' : ''}`, 'err');
+      else toast(`The fork of “${title}” is ready: it’s under the session in the list.`);
+    });
+    activeStore.addEventListener('fork', onFork);
+    return () => activeStore.removeEventListener('fork', onFork);
+  }, [activeStore]);
 
   if (!app.ready) return html`<div class="shell"><div class="boot"><span class="spinner lg"></span></div></div>`;
   const installHint = app.installEvent ? html`<button class="btn block" style="margin-top:12px" onClick=${() => app.install()}><${Icon} name="phone" /> Install Pocket Pilot</button>` : null;

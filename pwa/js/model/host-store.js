@@ -14,6 +14,12 @@ const DEFAULT_UNSUB_DELAY = 45000;
 // A conversation that was loading when the computer's agent host stopped isn't opened again by itself
 // for this long (see _hostStopped).
 const STALL_MS = 15 * 60 * 1000;
+// How long a fork may take to show up in its session. VS Code first copies the whole conversation (about
+// half a minute for one that keeps 400 MB on disk), and its answer to the request can come later still.
+const FORK_TIMEOUT_MS = 5 * 60 * 1000;
+// A model picked for a fork without a message applies only if the fork opens within this long (see
+// _applyForkModel): later, someone may have picked another one for it in VS Code.
+const FORK_MODEL_MS = 10 * 60 * 1000;
 
 const errorText = (err) => (err instanceof RpcError ? String(err.message).replace(/^RPC error -?\d+: /, '') : err?.message || String(err));
 // The connection went away (it is made again by itself): not something to show as an error.
@@ -97,6 +103,12 @@ export class HostStore extends EventTarget {
     // each watched session (kept until the session isn't watched anymore: opening a long one again costs).
     this._selected = new Map();
     this._opened = new Map();
+    // Forks being made (session -> {chat, from, at}), what was written for a session's next fork (session ->
+    // what the fork sheet had: kept while it's closed, and after a fork that wasn't made), and the model a
+    // fork made without a message starts with (chat -> model), set once the fork opens.
+    this.forks = new Map();
+    this.forkDrafts = new Map();
+    this._forkModels = new Map();
     this.kinds = new Map();
     this.unsubTimers = new Map();
     this.localTurns = new Map();
@@ -349,6 +361,7 @@ export class HostStore extends EventTarget {
     this.pending.delete(uri);
     for (const env of queued) this._apply(env);
     if (kind === 'session') this._ensureChat(uri);
+    else if (this._forkModels.has(uri)) this._applyForkModel(uri);
     this._emit(kind, uri);
   }
 
@@ -648,48 +661,121 @@ export class HostStore extends EventTarget {
     return this.client.request('createChat', params);
   }
 
+  /** Why the shown chat of a session (or `from`) can't be forked right now: a sentence, or null when it can. */
+  forkProblem(sessionUri, from = this.chatFor(sessionUri)) {
+    if (!this.client) return 'Not connected to your computer';
+    if (!this.canFork(sessionUri)) return "This session's agent can't fork its conversation";
+    if (this.forks.has(sessionUri)) return 'A fork of this session is being made: wait until it’s there';
+    if (!this.sessionState.get(sessionUri) || !from || !this.chatState.get(from)) return 'This session is still loading';
+    if (!this.forkPoint(from)) return 'There is nothing to fork yet: wait for the first answer';
+    return null;
+  }
+
+  /** The fork of a session being made right now ({chat, from, at}), or null. */
+  forking(sessionUri) {
+    return this.forks.get(sessionUri) || null;
+  }
+
   /**
    * Forks a chat of a session (`from`, the one shown by default) into a new chat of the same session, with
    * its conversation up to its last finished turn (or `turnId`), like VS Code's Fork Conversation. With a
-   * text (or files), the fork starts on it at once, with the chat's model. Resolves to the new chat once
-   * the session has it.
+   * text (or files), the fork starts on it at once, with `model`. Resolves to the new chat as soon as the
+   * session has it: VS Code adds it before it answers, and that answer can come much later (or get lost
+   * with a dropped connection). Every fork ends with a `fork` event too, {sessionUri, chat} or {sessionUri,
+   * error}, for the screen that is open by then; `draft` (what the fork sheet had) is kept when it fails.
    */
-  async forkChat(sessionUri, { from = this.chatFor(sessionUri), turnId = this.forkPoint(from), text = '', attachments, model, timeoutMs = 90000 } = {}) {
-    if (!this.client) throw new Error('Not connected to your computer');
+  async forkChat(sessionUri, { from = this.chatFor(sessionUri), turnId, text = '', attachments, model, draft, timeoutMs = FORK_TIMEOUT_MS } = {}) {
+    const why = this.forkProblem(sessionUri, from);
+    if (why) throw new Error(why);
     const st = this.sessionState.get(sessionUri);
-    if (!st || !from || !this.chatState.get(from)) throw new Error('This session is still loading');
-    if (!turnId) throw new Error('There is nothing to fork yet: wait for the first answer');
     const chat = newChatUri(st.defaultChat || from);
-    const params = { channel: sessionUri, chat, source: { kind: 'fork', chat: from, turnId } };
+    const params = { channel: sessionUri, chat, source: { kind: 'fork', chat: from, turnId: turnId || this.forkPoint(from) } };
     if (text || attachments?.length) {
       const message = { text: text || '', origin: { kind: 'user' } };
       if (attachments?.length) message.attachments = attachments;
       if (model) message.model = model;
       params.initialMessage = message;
     }
-    const there = () => !!this.sessionState.get(sessionUri)?.chats?.some((c) => c.resource === chat);
+    this.forks.set(sessionUri, { chat, from, at: Date.now() });
+    this.forkDrafts.delete(sessionUri);
+    // What a model picked for the fork is checked against when the fork opens (see _applyForkModel): read
+    // now, while the chat is open (it may not be by the time the fork is there).
+    const point = this.chatState.get(from)?.turns?.find((t) => t.id === params.source.turnId)?.startedAt;
+    const was = this.modelFor(from);
+    this._emit('sessions', sessionUri);
+    // In the session's state (while it's open) or in the session list (always).
+    const there = () => [this.sessionState.get(sessionUri)?.chats, this.sessions.get(sessionUri)?.chats].some((list) => list?.some((c) => c.resource === chat));
     let timer = null;
     let onChange = null;
-    const appeared = new Promise((resolve) => {
-      onChange = () => {
-        if (there()) resolve(true);
-      };
-      this.addEventListener('change', onChange);
-      timer = setTimeout(() => resolve(false), timeoutMs);
-    });
+    let outcome;
     try {
-      try {
-        await this._createChat(params);
-      } catch (err) {
-        // A long conversation can take VS Code longer to copy than a request waits, and a request sent just
-        // before the connection dropped may have arrived: the fork may still come.
-        if (!(err instanceof RpcTimeoutError) && !dropped(err)) throw new Error(`The fork could not be created: ${errorText(err).replace(/\.$/, '')}.`);
-      }
-      if (!there() && !(await appeared)) throw new Error('The forked chat did not appear, so it was most likely never created.');
-      return chat;
+      await new Promise((resolve, reject) => {
+        onChange = () => {
+          if (there()) resolve();
+        };
+        this.addEventListener('change', onChange);
+        const minutes = Math.round(timeoutMs / 60000);
+        timer = setTimeout(() => reject(new Error(`The forked chat didn't appear${minutes >= 1 ? ` within ${minutes} minute${minutes === 1 ? '' : 's'}` : ''}. If your computer is still making it, it shows up in the session when it's ready.`)), timeoutMs);
+        let sent;
+        try {
+          sent = Promise.resolve(this._createChat(params));
+        } catch (err) {
+          sent = Promise.reject(err);
+        }
+        sent.then(() => {
+          if (there()) resolve();
+        }, (err) => {
+          // A long conversation can take VS Code longer to copy than a request waits, and a request sent just
+          // before the connection dropped may have arrived: the fork may still come.
+          if (err instanceof RpcTimeoutError || dropped(err)) return;
+          if (there()) resolve();
+          else reject(new Error(`The fork could not be created: ${errorText(err).replace(/\.$/, '')}.`));
+        });
+        if (there()) resolve();
+      });
+      outcome = { sessionUri, chat, message: !!params.initialMessage };
+    } catch (err) {
+      outcome = { sessionUri, error: err };
     } finally {
       clearTimeout(timer);
       this.removeEventListener('change', onChange);
+      this.forks.delete(sessionUri);
+    }
+    if (outcome.error) {
+      if (draft) this.forkDrafts.set(sessionUri, draft);
+    } else if (model && !params.initialMessage) {
+      this._forkModels.set(chat, { model, at: Date.now(), point, was });
+      this._applyForkModel(chat);
+    }
+    this._emit('sessions', sessionUri);
+    this.dispatchEvent(new CustomEvent('fork', { detail: outcome }));
+    if (outcome.error) throw outcome.error;
+    return chat;
+  }
+
+  /**
+   * A fork made without a message starts with the model picked for it: once its chat is open, the model
+   * becomes its draft's, as VS Code's picker would set it. Only for a fork nobody has used yet: opened soon
+   * after it was made, with no turn after the copied ones and no other model picked for it (in VS Code,
+   * say). Nothing changes when it already has that model.
+   */
+  _applyForkModel(chat) {
+    const want = this._forkModels.get(chat);
+    const cs = this.chatState.get(chat);
+    if (!want || !cs || !this.client) return;
+    this._forkModels.delete(chat);
+    const same = (a, b) => !!a && !!b && a.id === b.id && JSON.stringify(a.config || {}) === JSON.stringify(b.config || {});
+    if (Date.now() - want.at > FORK_MODEL_MS) return;
+    // Copied turns keep the times they started at: a later one is the fork's own (unknown: not applied).
+    const last = cs.turns?.[cs.turns.length - 1];
+    if (cs.activeTurn || !want.point || last?.startedAt !== want.point) return;
+    const draft = cs.draft?.model;
+    if (draft && !same(draft, want.was) && !same(draft, want.model)) return;
+    if (same(this.modelFor(chat), want.model)) return;
+    try {
+      this.setModel(chat, want.model);
+    } catch {
+      /* offline: the fork keeps the model it has */
     }
   }
 

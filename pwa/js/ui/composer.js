@@ -71,7 +71,7 @@ const STEERING_STUCK_MS = 20000;
  * until Show all, Edit (or tap the text), Send Immediately for queued messages, and Remove. A long
  * message scrolls inside its box, and so does the list, so the chat above always stays in view.
  */
-function PendingItem({ store, sessionUri, chat, kind, item }) {
+function PendingItem({ store, sessionUri, chat, kind, item, onEditing }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const [open, setOpen] = useState(false);
@@ -79,6 +79,13 @@ function PendingItem({ store, sessionUri, chat, kind, item }) {
   const [, tick] = useState(0);
   const box = useRef(null);
   const shown = useRef(null);
+  // The chat box knows a message is being edited (a fork that's ready then doesn't open over it).
+  useEffect(() => {
+    onEditing?.(item.id, editing);
+  }, [editing]);
+  useEffect(() => () => {
+    onEditing?.(item.id, false);
+  }, []);
   const text = item.message?.text || '';
   const { images, others } = splitAttachments(item.message);
   const read = (u) => store.readImage(u);
@@ -200,7 +207,7 @@ function PendingItem({ store, sessionUri, chat, kind, item }) {
 const SpeechRecognition = typeof window !== 'undefined' ? window.SpeechRecognition || window.webkitSpeechRecognition : null;
 
 /** Dictation with the browser's speech recognition (the text lands in the input for review). */
-function useDictation(getText, setText) {
+export function useDictation(getText, setText) {
   const rec = useRef(null);
   const [listening, setListening] = useState(false);
   useEffect(() => () => rec.current?.abort(), []);
@@ -250,13 +257,13 @@ function useDictation(getText, setText) {
   return { supported: !!SpeechRecognition, listening, toggle: () => (listening ? stop() : start()), stop, cancel };
 }
 
-// VS Code's /fork, typed in the chat: forks the conversation, with what follows as the new chat's first message.
-const FORK_COMMAND = /^\/fork(?:\s+([\s\S]*))?$/i;
-
-export function Composer({ store, conn, sessionUri, session, chat, chatState, autoFocus = false, draftKey = `draft:${sessionUri}`, onFork = null, forking = false }) {
-  const [text, setText] = useState(() => sessionStorage.getItem(draftKey) || '');
-  const [attachments, setAttachments] = useState([]);
-  const readImage = (u) => store.readImage(u);
+/**
+ * The files of a message being written: each goes to the session's folder on the computer as soon as it's
+ * picked, one after the other, with how far it got (see AttachmentChips). `initial`: files already there.
+ * Leaving (the chat, or the sheet the message is written in) stops what is still on its way.
+ */
+export function useUploads(conn, sessionUri, initial = []) {
+  const [attachments, setAttachments] = useState(initial);
   // Files on their way to the computer, with how far they got (kept in a ref too: updates come fast).
   const [sending, setSendingState] = useState([]);
   const sendingRef = useRef([]);
@@ -265,77 +272,10 @@ export function Composer({ store, conn, sessionUri, session, chat, chatState, au
     setSendingState(sendingRef.current);
   };
   const jobSeq = useRef(0);
-  const [sheet, setSheet] = useState(null);
-  const [menu, setMenu] = useState(false);
-  // Full screen, for a long message, and whether the text already runs over more than one line.
-  const [expanded, setExpanded] = useState(false);
-  const [tall, setTall] = useState(false);
-  const ta = useRef(null);
-  const fileInput = useRef(null);
-  const textRef = useRef(text);
-  textRef.current = text;
-  const dictation = useDictation(() => textRef.current, setText);
-  useEscape(expanded, () => setExpanded(false));
-
-  useEffect(() => {
-    if (text) sessionStorage.setItem(draftKey, text);
-    else sessionStorage.removeItem(draftKey);
-    const el = ta.current;
-    if (el) {
-      // Full screen, the input takes the room it gets; otherwise it grows with the text.
-      el.style.height = 'auto';
-      if (!expanded) el.style.height = `${Math.min(180, el.scrollHeight)}px`;
-      else el.style.height = '';
-      const cs = getComputedStyle(el);
-      setTall(el.scrollHeight >= (parseFloat(cs.minHeight) || 42) + (parseFloat(cs.lineHeight) || 22) * 0.6);
-    }
-  }, [text, expanded, tall]);
-
-  const toggleExpanded = () => {
-    setExpanded(!expanded);
-    // Still in the tap, so the keyboard opens (or stays) on a phone.
-    ta.current?.focus({ preventScroll: true });
-  };
-
-  // Desktop: focus the input when a session opens, like VS Code's chat (not on touch, where it pops the keyboard).
-  useEffect(() => {
-    if (autoFocus && fine()) ta.current?.focus({ preventScroll: true });
-  }, []);
-
-  // Leaving the chat stops what's still on its way (its attachments go with the chat box).
   useEffect(() => () => {
     for (const s of sendingRef.current) s.ctrl.abort();
   }, []);
 
-  const active = !!chatState?.activeTurn;
-  const currentModel = chat ? store.modelFor(chat) : null;
-  const models = store.models(session?.provider);
-  // The chat's own mode and approvals (VS Code sets them per chat), over the session's.
-  const cfg = store.configFor(sessionUri, chat);
-  const props = cfg?.schema?.properties || {};
-  const values = cfg?.values || {};
-  const modeOpts = enumOptions(props.mode);
-  const approveOpts = enumOptions(props.autoApprove);
-  const label = (opts, v) => opts.find((o) => o.value === v)?.label || v;
-  // VS Code's Auto Reply setting (chat.autoReply) answers the agent's questions in every mode.
-  const autoReply = store.root?.config?.values?.autoReplyEnabled === true;
-  const setConfig = (change) => {
-    try {
-      store.setConfig(sessionUri, change, chat);
-    } catch (err) {
-      toast(err.message, 'err');
-    }
-  };
-
-  const setModel = (m) => {
-    try {
-      store.setModel(chat, m);
-    } catch (err) {
-      toast(err.message, 'err');
-    }
-  };
-
-  /** Sends the files to the session's folder on the computer, one after the other, each with its progress. */
   async function addFiles(files) {
     const jobs = [];
     for (const file of files) {
@@ -371,6 +311,129 @@ export function Composer({ store, conn, sessionUri, session, chat, chatState, au
     setSending((s) => s.filter((x) => x.key !== key));
   };
 
+  // Ctrl+V / ⌘V of a screenshot or copied files attaches them; pasted text stays text.
+  const onPaste = (e) => {
+    const files = pastedFiles(e.clipboardData, [...attachments, ...sendingRef.current].filter((a) => a.name.startsWith('Pasted image')).length);
+    if (!files) return;
+    e.preventDefault();
+    addFiles(files);
+  };
+
+  // Files dropped anywhere on the input area are attached.
+  const [dragging, setDragging] = useState(false);
+  const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+  const drop = {
+    onDragOver: (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      if (!dragging) setDragging(true);
+    },
+    onDragLeave: (e) => {
+      if (!e.currentTarget.contains(e.relatedTarget)) setDragging(false);
+    },
+    onDrop: (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      setDragging(false);
+      addFiles([...e.dataTransfer.files]);
+    },
+  };
+
+  return { attachments, setAttachments, sending, sendingRef, addFiles, stopSending, onPaste, dragging, drop };
+}
+
+/**
+ * Makes a textarea grow with its text (up to 180 px), or take the room it gets full screen. Says whether the
+ * text runs over more than one line, when the full-screen button shows.
+ */
+export function useAutoGrow(ta, text, expanded) {
+  const [tall, setTall] = useState(false);
+  useEffect(() => {
+    const el = ta.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    if (!expanded) el.style.height = `${Math.min(180, el.scrollHeight)}px`;
+    else el.style.height = '';
+    const cs = getComputedStyle(el);
+    setTall(el.scrollHeight >= (parseFloat(cs.minHeight) || 42) + (parseFloat(cs.lineHeight) || 22) * 0.6);
+  }, [text, expanded, tall]);
+  return tall;
+}
+
+// VS Code's /fork, typed in the chat: forks the conversation, with what follows as the new chat's first message.
+const FORK_COMMAND = /^\/fork(?:\s+([\s\S]*))?$/i;
+
+export function Composer({ store, conn, sessionUri, session, chat, chatState, autoFocus = false, draftKey = `draft:${sessionUri}`, onFork = null, busyRef = null }) {
+  const [text, setText] = useState(() => sessionStorage.getItem(draftKey) || '');
+  const readImage = (u) => store.readImage(u);
+  // Its files go with the chat box: leaving the chat stops what's still on its way.
+  const { attachments, setAttachments, sending, sendingRef, addFiles, stopSending, onPaste, dragging, drop } = useUploads(conn, sessionUri);
+  const [sheet, setSheet] = useState(null);
+  const [menu, setMenu] = useState(false);
+  // Full screen, for a long message, and whether the text already runs over more than one line.
+  const [expanded, setExpanded] = useState(false);
+  const ta = useRef(null);
+  const fileInput = useRef(null);
+  const textRef = useRef(text);
+  textRef.current = text;
+  const dictation = useDictation(() => textRef.current, setText);
+  useEscape(expanded, () => setExpanded(false));
+  // Waiting messages being edited right now (each edit lives in its PendingItem).
+  const editing = useRef(new Set());
+  const onEditing = (id, on) => {
+    if (on) editing.current.add(id);
+    else editing.current.delete(id);
+  };
+  // Whether the chat box is in use: something written, files picked or on their way, an edit open, the
+  // microphone on. Its screen asks before it opens another chat (a fork that's ready) over it.
+  if (busyRef) busyRef.current = () => !!textRef.current.trim() || attachments.length > 0 || sendingRef.current.length > 0 || expanded || dictation.listening || editing.current.size > 0;
+
+  useEffect(() => {
+    if (text) sessionStorage.setItem(draftKey, text);
+    else sessionStorage.removeItem(draftKey);
+  }, [text]);
+  const tall = useAutoGrow(ta, text, expanded);
+
+  const toggleExpanded = () => {
+    setExpanded(!expanded);
+    // Still in the tap, so the keyboard opens (or stays) on a phone.
+    ta.current?.focus({ preventScroll: true });
+  };
+
+  // Desktop: focus the input when a session opens, like VS Code's chat (not on touch, where it pops the keyboard).
+  useEffect(() => {
+    if (autoFocus && fine()) ta.current?.focus({ preventScroll: true });
+  }, []);
+
+  const active = !!chatState?.activeTurn;
+  const currentModel = chat ? store.modelFor(chat) : null;
+  const models = store.models(session?.provider);
+  // The chat's own mode and approvals (VS Code sets them per chat), over the session's.
+  const cfg = store.configFor(sessionUri, chat);
+  const props = cfg?.schema?.properties || {};
+  const values = cfg?.values || {};
+  const modeOpts = enumOptions(props.mode);
+  const approveOpts = enumOptions(props.autoApprove);
+  const label = (opts, v) => opts.find((o) => o.value === v)?.label || v;
+  // VS Code's Auto Reply setting (chat.autoReply) answers the agent's questions in every mode.
+  const autoReply = store.root?.config?.values?.autoReplyEnabled === true;
+  const setConfig = (change) => {
+    try {
+      store.setConfig(sessionUri, change, chat);
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  };
+
+  const setModel = (m) => {
+    try {
+      store.setModel(chat, m);
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  };
+
   /** how: 'send' (idle), 'steer' (default while working), 'queue' or 'stop'. */
   function send(how) {
     if (!text.trim() && !attachments.length) return;
@@ -382,20 +445,15 @@ export function Composer({ store, conn, sessionUri, session, chat, chatState, au
     const atts = attachments.flatMap((a) => a.items);
     const forkCmd = onFork ? FORK_COMMAND.exec(text.trim()) : null;
     if (forkCmd) {
-      if (forking) return;
       const prompt = (forkCmd[1] || '').trim() || (atts.length ? filesOnlyText(attachments.map((a) => !!a.picture)) : '');
       dictation.cancel();
       setMenu(false);
-      // The text stays until the fork is there: if it fails, it can be sent again.
-      Promise.resolve(onFork({ text: prompt, attachments: atts })).then((ok) => {
-        if (!ok) return;
-        haptic(10);
-        // This chat closes as the fork opens: its draft mustn't come back with the command in it.
-        sessionStorage.removeItem(draftKey);
-        setText('');
-        setAttachments([]);
-        setExpanded(false);
-      });
+      // The message goes with the fork (and comes back in Fork conversation if the fork isn't made).
+      if (!onFork({ text: prompt, files: attachments, model: currentModel || undefined })) return;
+      haptic(10);
+      setText('');
+      setAttachments([]);
+      setExpanded(false);
       return;
     }
     const t = text.trim() || filesOnlyText(attachments.map((a) => !!a.picture));
@@ -433,49 +491,21 @@ export function Composer({ store, conn, sessionUri, session, chat, chatState, au
     }
   };
 
-  // Ctrl+V / ⌘V of a screenshot or copied files attaches them; pasted text stays text.
-  const onPaste = (e) => {
-    const files = pastedFiles(e.clipboardData, [...attachments, ...sendingRef.current].filter((a) => a.name.startsWith('Pasted image')).length);
-    if (!files) return;
-    e.preventDefault();
-    addFiles(files);
-  };
-
-  // Files dropped anywhere on the input area are attached.
-  const [dragging, setDragging] = useState(false);
-  const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
-  const onDragOver = (e) => {
-    if (!hasFiles(e)) return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect = 'copy';
-    if (!dragging) setDragging(true);
-  };
-  const onDragLeave = (e) => {
-    if (!e.currentTarget.contains(e.relatedTarget)) setDragging(false);
-  };
-  const onDrop = (e) => {
-    if (!hasFiles(e)) return;
-    e.preventDefault();
-    setDragging(false);
-    addFiles([...e.dataTransfer.files]);
-  };
-
   // Each waiting message once, with its own kind (VS Code 1.144 keeps steering in the queue list too).
   const pending = store.pendingMessages(chat);
-  // While a fork is being made from here, nothing more is sent.
-  const hasText = (!!text.trim() || attachments.length > 0) && !forking;
+  const hasText = !!text.trim() || attachments.length > 0;
   const mode = values.mode || props.mode?.default;
   const approval = values.autoApprove || props.autoApprove?.default;
   const chip = modelChip(models, currentModel);
   const opts = hasOptions(models, currentModel) ? optionsChip(models, currentModel) : '';
   const placeholder = dictation.listening ? 'Listening…' : active ? 'Steer the agent, or add to the queue…' : `Ask ${providerLabel(session?.provider)} or describe a task…`;
-  return html`<div class=${`composer-wrap ${dragging ? 'dropping' : ''} ${expanded ? 'expanded' : ''}`} onDragOver=${onDragOver} onDragLeave=${onDragLeave} onDrop=${onDrop}>
+  return html`<div class=${`composer-wrap ${dragging ? 'dropping' : ''} ${expanded ? 'expanded' : ''}`} onDragOver=${drop.onDragOver} onDragLeave=${drop.onDragLeave} onDrop=${drop.onDrop}>
     ${pending.length > 0 && html`<div class="pending-list">
-      ${pending.map((m) => html`<${PendingItem} key=${m.id} store=${store} sessionUri=${sessionUri} chat=${chat} kind=${m.kind} item=${m} />`)}
+      ${pending.map((m) => html`<${PendingItem} key=${m.id} store=${store} sessionUri=${sessionUri} chat=${chat} kind=${m.kind} item=${m} onEditing=${onEditing} />`)}
     </div>`}
     <div class=${`composer ${dictation.listening ? 'listening' : ''} ${tall ? 'tall' : ''}`}>
       <${GrowButton} expanded=${expanded} onToggle=${toggleExpanded} />
-      <${AttachmentChips} list=${attachments} read=${readImage} onRemove=${(i) => setAttachments(attachments.filter((_, j) => j !== i))} sending=${sending} onStop=${stopSending} busy=${forking ? 1 : 0} busyLabel="Forking the conversation…" />
+      <${AttachmentChips} list=${attachments} read=${readImage} onRemove=${(i) => setAttachments(attachments.filter((_, j) => j !== i))} sending=${sending} onStop=${stopSending} />
       <textarea ref=${ta} rows="1" placeholder=${placeholder} value=${text} onInput=${(e) => setText(e.target.value)} onKeyDown=${onKey} onPaste=${onPaste}></textarea>
       <input ref=${fileInput} type="file" multiple class="hidden" onChange=${(e) => { addFiles([...e.target.files]); e.target.value = ''; }} />
       <div class="cbar">

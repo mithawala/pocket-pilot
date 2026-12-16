@@ -12,16 +12,31 @@ const turn = (id, text) => ({ id, startedAt: '2026-12-16T20:00:00Z', state: 'com
 
 /**
  * A scripted agent host with one session, whose chat has two finished turns. `fork`: how it answers
- * createChat ('ok' adds the chat to the session like VS Code, 'refuse' errors, 'silent' never adds it).
+ * createChat ('ok' adds the chat to the session like VS Code, then answers; 'late' adds it and doesn't
+ * answer, like a VS Code still busy with it; 'hold' waits for the test's finishFork(); 'refuse' errors;
+ * 'silent' never adds it).
  */
-function fakeHost(transport, { fork = 'ok', capabilities = { multipleChats: { fork: true } }, active = false } = {}) {
+function fakeHost(transport, { fork = 'ok', capabilities = { multipleChats: { fork: true } }, active = false, turns = [turn('t1', 'one'), turn('t2', 'two')] } = {}) {
   let seq = 100;
   const received = [];
   const subscriptions = new Set();
-  const chats = new Map([[MAIN, { resource: MAIN, title: '', status: S.Idle | S.IsRead, turns: [turn('t1', 'one'), turn('t2', 'two')], ...(active ? { activeTurn: { ...turn('t3', 'three'), state: undefined, responseParts: [] } } : {}) }]]);
+  const chats = new Map([[MAIN, { resource: MAIN, title: '', status: S.Idle | S.IsRead, turns, ...(active ? { activeTurn: { ...turn('t3', 'three'), state: undefined, responseParts: [] } } : {}) }]]);
   const sessionState = { provider: 'copilotcli', title: 'Work', status: S.Idle | S.IsRead, lifecycle: 'ready', defaultChat: MAIN, chats: [{ resource: MAIN, title: '', status: S.Idle | S.IsRead, origin: { kind: 'user' } }] };
   const send = (m) => transport.send(m);
   const push = (channel, action) => send({ jsonrpc: '2.0', method: 'action', params: { channel, action, serverSeq: ++seq } });
+  let held = null;
+  // Like VS Code: the conversation copied into the new chat, the chat added to the session (on its channel
+  // and in the session list), then the answer.
+  const addFork = ({ chat, source }) => {
+    const from = chats.get(source.chat);
+    const at = from.turns.findIndex((t) => t.id === source.turnId);
+    const summary = { resource: chat, title: 'Forked: Work', status: S.Idle | S.IsRead, origin: { kind: 'fork', chat: source.chat, turnId: source.turnId } };
+    chats.set(chat, { resource: chat, title: summary.title, status: summary.status, turns: from.turns.slice(0, at + 1).map((t) => ({ ...t, id: `${t.id}-copy` })) });
+    sessionState.chats = [...sessionState.chats, summary];
+    push(SESSION, { type: 'session/chatAdded', summary });
+    send({ jsonrpc: '2.0', method: 'root/sessionSummaryChanged', params: { channel: 'ahp-root://', session: SESSION, changes: { chats: sessionState.chats } } });
+    return chat;
+  };
   (async () => {
     for (;;) {
       const f = await transport.recv();
@@ -44,15 +59,13 @@ function fakeHost(transport, { fork = 'ok', capabilities = { multipleChats: { fo
           send({ jsonrpc: '2.0', id: m.id, error: { code: -32602, message: 'Cannot fork: no turns to fork from' } });
           continue;
         }
-        if (fork === 'ok') {
-          const { chat, source } = m.params;
-          const from = chats.get(source.chat);
-          const at = from.turns.findIndex((t) => t.id === source.turnId);
-          const summary = { resource: chat, title: 'Forked: Work', status: S.Idle | S.IsRead, origin: { kind: 'fork', chat: source.chat, turnId: source.turnId } };
-          chats.set(chat, { resource: chat, title: summary.title, status: summary.status, turns: from.turns.slice(0, at + 1).map((t) => ({ ...t, id: `${t.id}-copy` })) });
-          sessionState.chats = [...sessionState.chats, summary];
-          // VS Code adds the chat to the session first, then answers.
-          push(SESSION, { type: 'session/chatAdded', summary });
+        if (fork === 'hold') {
+          held = m;
+          continue;
+        }
+        if (fork === 'ok' || fork === 'late') {
+          addFork(m.params);
+          if (fork === 'late') continue;
         }
         reply(null);
       } else if (m.method === 'dispatchAction') {
@@ -62,7 +75,21 @@ function fakeHost(transport, { fork = 'ok', capabilities = { multipleChats: { fo
       }
     }
   })();
-  return { received, subscriptions, push, sessionState };
+  return {
+    received,
+    subscriptions,
+    push,
+    sessionState,
+    chats,
+    /** Ends the fork held back ('hold'): the chat is added and the request answered. */
+    finishFork() {
+      const m = held;
+      held = null;
+      const chat = addFork(m.params);
+      send({ jsonrpc: '2.0', id: m.id, result: null });
+      return chat;
+    },
+  };
 }
 
 function setup(hostOpts, storeOpts = { unsubscribeDelayMs: 40 }) {
@@ -115,22 +142,110 @@ test('fork and send: the first message goes with the request, with the chat\'s m
   stop();
 });
 
-test('a fork the computer refuses says why; one that never comes says it most likely was never made', async () => {
+test('a fork the computer refuses says why; one that never comes says so, and what was written for it is kept', async () => {
   const refused = await opened({ fork: 'refuse' });
-  await assert.rejects(refused.store.forkChat(SESSION), /^Error: The fork could not be created: Cannot fork: no turns to fork from\.$/);
+  await assert.rejects(refused.store.forkChat(SESSION, { draft: { text: 'write the docs' } }), /^Error: The fork could not be created: Cannot fork: no turns to fork from\.$/);
+  assert.deepEqual(refused.store.forkDrafts.get(SESSION), { text: 'write the docs' }, 'the fork sheet opens with it again');
+  assert.equal(refused.store.forking(SESSION), null);
   refused.stop();
   const silent = await opened({ fork: 'silent' });
-  await assert.rejects(silent.store.forkChat(SESSION, { timeoutMs: 100 }), /The forked chat did not appear, so it was most likely never created\./);
+  await assert.rejects(silent.store.forkChat(SESSION, { timeoutMs: 100 }), /The forked chat didn't appear\. If your computer is still making it, it shows up in the session when it's ready\./);
   assert.equal(silent.store.threads(SESSION).length, 1);
   silent.stop();
 });
 
-test('nothing to fork before the first answer, and no fork where the agent can\'t', async () => {
-  const { store, stop } = await opened({ capabilities: null });
-  assert.equal(store.canFork(SESSION), false);
-  store.chatState.set(MAIN, { ...store.chatState.get(MAIN), turns: [] });
-  await assert.rejects(store.forkChat(SESSION), /nothing to fork yet/);
+test('a fork is there as soon as the session has it, however long VS Code takes to answer (it copies the whole conversation first)', async () => {
+  const { store, host, stop } = await opened({ fork: 'late' }, { unsubscribeDelayMs: 40, requestTimeoutMs: 60000 });
+  const events = [];
+  store.addEventListener('fork', (e) => events.push(e.detail));
+  const t0 = Date.now();
+  const made = store.forkChat(SESSION, { text: 'Now write the docs', draft: { text: 'Now write the docs' } });
+  // Being made: it shows (as a tab and under its session), and the session isn't forked twice at once.
+  assert.equal(store.forking(SESSION)?.from, MAIN);
+  assert.match(store.forkProblem(SESSION), /being made/);
+  assert.equal(store.forkDrafts.has(SESSION), false, 'what goes with the fork leaves the sheet');
+  const chat = await made;
+  assert.ok(Date.now() - t0 < 1000, `there at once, without VS Code's answer (${Date.now() - t0} ms)`);
+  assert.ok(host.received.some((m) => m.method === 'createChat'), 'asked');
+  assert.equal(store.forking(SESSION), null);
+  assert.equal(store.forkProblem(SESSION), null);
+  assert.deepEqual(events, [{ sessionUri: SESSION, chat, message: true }], 'the screen that is open hears of it');
+  assert.equal(store.forkDrafts.has(SESSION), false);
   stop();
+  store.dispose();
+});
+
+test('nothing to fork before the first answer, and no fork where the agent can\'t', async () => {
+  const none = await opened({ capabilities: null });
+  assert.equal(none.store.canFork(SESSION), false);
+  assert.match(none.store.forkProblem(SESSION), /can't fork/);
+  await assert.rejects(none.store.forkChat(SESSION), /can't fork/);
+  none.stop();
+  const fresh = await opened({ turns: [] });
+  assert.match(fresh.store.forkProblem(SESSION), /nothing to fork yet/);
+  await assert.rejects(fresh.store.forkChat(SESSION), /nothing to fork yet/);
+  fresh.stop();
+});
+
+test('a fork made without a message starts with the model picked for it, once it opens', async () => {
+  const { store, host, stop } = await opened();
+  const model = { id: 'gpt-5-mini', config: { thinkingLevel: 'low' } };
+  const fork = await store.forkChat(SESSION, { model });
+  assert.ok(!host.received.find((m) => m.method === 'createChat').params.initialMessage, 'no message, so no first turn');
+  store.selectChat(SESSION, fork);
+  await until(() => host.received.some((m) => m.method === 'dispatchAction' && m.params.channel === fork && m.params.action.type === 'chat/draftChanged'));
+  const draft = host.received.find((m) => m.method === 'dispatchAction' && m.params.channel === fork).params.action.draft;
+  assert.deepEqual(draft.model, model, 'VS Code\'s picker shows it too');
+  stop();
+});
+
+test('the model picked for a fork isn\'t forced on one already used in VS Code by the time it opens here', async () => {
+  const { store, host, stop } = await opened();
+  const fork = await store.forkChat(SESSION, { model: { id: 'gpt-5-mini' } });
+  // Before the phone opens it, the fork was used in VS Code, with another model.
+  host.chats.get(fork).turns.push({ ...turn('t9', 'go on'), startedAt: '2026-12-16T21:00:00Z', message: { text: 'go on', origin: { kind: 'user' }, model: { id: 'claude-opus-5.5' } } });
+  store.selectChat(SESSION, fork);
+  await until(() => store.chatState.get(fork));
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(!host.received.some((m) => m.method === 'dispatchAction' && m.params.channel === fork), 'its model stays');
+  assert.equal(store.modelFor(fork).id, 'claude-opus-5.5');
+  stop();
+});
+
+test('nor when you left the session while the fork was made (its chat isn\'t open anymore by then)', async () => {
+  const { store, host, stop } = await opened({ fork: 'hold' }, { unsubscribeDelayMs: 20 });
+  const made = store.forkChat(SESSION, { model: { id: 'gpt-5-mini' } });
+  await until(() => host.received.some((m) => m.method === 'createChat'));
+  stop();
+  await until(() => !store.chatState.get(MAIN) && !host.subscriptions.has(SESSION));
+  const fork = host.finishFork();
+  assert.equal(await made, fork, 'the session list says the fork is there');
+  // Used in VS Code before the phone opens it.
+  host.chats.get(fork).turns.push({ ...turn('t9', 'go on'), startedAt: '2026-12-16T21:00:00Z', message: { text: 'go on', origin: { kind: 'user' }, model: { id: 'claude-opus-5.5' } } });
+  const again = store.watchSession(SESSION);
+  await until(() => store.sessionState.get(SESSION)?.chats?.some((c) => c.resource === fork));
+  store.selectChat(SESSION, fork);
+  await until(() => store.chatState.get(fork));
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(!host.received.some((m) => m.method === 'dispatchAction' && m.params.channel === fork), 'its model stays');
+  again();
+});
+
+test('a fork nobody used gets the model picked for it, also when you left the session while it was made', async () => {
+  const { store, host, stop } = await opened({ fork: 'hold' }, { unsubscribeDelayMs: 20 });
+  const model = { id: 'gpt-5-mini' };
+  const made = store.forkChat(SESSION, { model });
+  await until(() => host.received.some((m) => m.method === 'createChat'));
+  stop();
+  await until(() => !store.chatState.get(MAIN) && !host.subscriptions.has(SESSION));
+  const fork = host.finishFork();
+  await made;
+  const again = store.watchSession(SESSION);
+  await until(() => store.sessionState.get(SESSION)?.chats?.some((c) => c.resource === fork));
+  store.selectChat(SESSION, fork);
+  await until(() => host.received.some((m) => m.method === 'dispatchAction' && m.params.channel === fork && m.params.action.type === 'chat/draftChanged'));
+  assert.deepEqual(host.received.find((m) => m.method === 'dispatchAction' && m.params.channel === fork).params.action.draft.model, model);
+  again();
 });
 
 test('the chat shown gets what you send; the main chat stays open while you look at the fork, and both close with the session', async () => {

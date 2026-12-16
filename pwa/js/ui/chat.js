@@ -3,7 +3,9 @@ import { Icon, Sheet, StatusPill, Spinner, toast } from './common.js';
 import { Turn, PendingTurn, SubagentRequests } from './parts.js';
 import { Composer } from './composer.js';
 import { ConnectionBanner } from './sessions.js';
+import { ChatTabs, ForkSheet, threadStatus } from './forks.js';
 import { statusOf, folderName, providerLabel, filePath, hostApp, S, has } from '../lib/format.js';
+import { filesOnlyText } from '../lib/uploads.js';
 import { waitingOn, subagentAsks } from '../lib/asks.js';
 import { canonicalLanguage, highlightElement } from '../lib/highlight.js';
 import { loadPicture, mimeFromName, pictureError } from '../lib/attachments.js';
@@ -53,7 +55,7 @@ function FileViewer({ store, uri, onClose }) {
   </${Sheet}>`;
 }
 
-function SessionMenu({ open, onClose, store, uri, session, onDeleted, onFiles, onFork, fork, onArchiveChat }) {
+function SessionMenu({ open, onClose, store, uri, session, onDeleted, onFiles, onFork, forking, fork, onArchiveChat }) {
   const [name, setName] = useState('');
   useEffect(() => setName(session?.title || ''), [open]);
   return html`<${Sheet} open=${open} onClose=${onClose} title="Session">
@@ -63,7 +65,7 @@ function SessionMenu({ open, onClose, store, uri, session, onDeleted, onFiles, o
         <button class="btn sm" onClick=${() => { store.rename(uri, name.trim()); onClose(); }} disabled=${!name.trim()}>Rename</button></div>
       </div>
       <div class="kv">${(session?.workingDirectories || []).map(filePath).join('\n')}</div>
-      ${onFork && html`<button class="btn block" onClick=${() => { onClose(); onFork(); }}><${Icon} name="branch" /> Fork conversation</button>`}
+      ${onFork && html`<button class="btn block" disabled=${forking} onClick=${() => { onClose(); onFork(); }}>${forking ? html`<${Spinner} /> Forking…` : html`<${Icon} name="branch" /> Fork conversation`}</button>`}
       <button class="btn block" onClick=${() => { onClose(); onFiles(); }}><${Icon} name="folder" /> Files</button>
       ${fork && html`<button class="btn block" onClick=${() => { onClose(); onArchiveChat(); }}><${Icon} name="archive" /> Archive this fork</button>`}
       <button class="btn block" onClick=${() => { store.archive(uri, true); onClose(); onDeleted(); }}><${Icon} name="archive" /> ${fork ? 'Archive the whole session' : 'Archive'}</button>
@@ -81,71 +83,6 @@ function SessionMenu({ open, onClose, store, uri, session, onDeleted, onFiles, o
   </${Sheet}>`;
 }
 
-/**
- * Forks the conversation into a new chat of the session (VS Code's Fork Conversation): it starts with the
- * conversation up to the last finished answer, and both chats can work at the same time.
- */
-function ForkSheet({ open, onClose, store, chat, busy, onFork }) {
-  const [text, setText] = useState('');
-  useEffect(() => {
-    if (open) setText('');
-  }, [open]);
-  const point = store.forkPoint(chat);
-  const running = !!store.chatState.get(chat)?.activeTurn;
-  const prompt = text.trim();
-  return html`<${Sheet} open=${open} onClose=${onClose} title="Fork conversation">
-    <div class="stack fork-sheet">
-      <p class="sheet-note">Starts a new chat in this session that knows everything said so far${running ? html`, up to the last finished answer (not what the agent is doing right now)` : ''}. Both chats can then work at the same time, in the same folder on your computer. Switch between them at the top of the chat.</p>
-      <p class="sheet-note muted small new-note"><${Icon} name="info" size="15" /><span>Give the two chats different tasks: if both change the same files, they can get in each other's way.</span></p>
-      <div class="field"><label for="fork-prompt">First message for the new chat (optional)</label>
-        <textarea id="fork-prompt" class="input" rows="3" placeholder="What should the new chat do?" value=${text} onInput=${(e) => setText(e.target.value)}></textarea>
-      </div>
-      <button class="btn primary block" disabled=${busy || !point} onClick=${() => onFork({ text: prompt })}>${busy ? html`<${Spinner} /> Forking…` : prompt ? html`<${Icon} name="branch" /> Fork and send` : html`<${Icon} name="branch" /> Fork`}</button>
-      ${!point && html`<p class="muted small">There is nothing to fork yet: wait for the first answer.</p>`}
-    </div>
-  </${Sheet}>`;
-}
-
-/** A conversation's status as its tab shows it (S bits): the open chat's from what it shows. */
-function threadStatus(t, { current, others, chatState, waiting }) {
-  if (t.resource === current && chatState) {
-    if (waiting > 0) return S.Input;
-    if (chatState.activeTurn) return S.InProgress;
-    return chatState.turns?.[chatState.turns.length - 1]?.state === 'error' ? S.Error : S.Idle;
-  }
-  if (others.some((o) => o.chat === t.resource)) return S.Input;
-  const s = typeof t.status === 'number' ? t.status : S.Idle;
-  return has(s, S.InProgress) ? S.InProgress : has(s, S.Error) ? S.Error : S.Idle;
-}
-
-/**
- * The conversations of a session as tabs above the chat (VS Code lists them under the session): its main
- * chat and its forks, each with what it's doing, and + to fork again.
- */
-function ChatTabs({ threads, current, statusOf: stat, onOpen, onFork }) {
-  const ref = useRef(null);
-  useEffect(() => {
-    ref.current?.querySelector('.ctab.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [current]);
-  return html`<div class="chat-tabs" ref=${ref} role="tablist" aria-label="Chats in this session">
-    ${threads.map((t) => {
-      const st = statusOf(stat(t));
-      const on = t.resource === current;
-      const unread = !on && !t.main && typeof t.status === 'number' && !has(t.status, S.IsRead);
-      const icon = st.key === 'running' ? html`<span class="spinner" aria-label="Working"></span>`
-        : st.key === 'input' ? html`<${Icon} name="alert-circle" />`
-        : st.key === 'error' ? html`<${Icon} name="circle-x" />`
-        : unread ? html`<span class="udot" aria-label="Unread"></span>`
-        : html`<${Icon} name=${t.main ? 'chat' : 'branch'} />`;
-      const label = t.main ? 'Main chat' : t.title || 'Fork';
-      return html`<button key=${t.resource} role="tab" aria-selected=${on ? 'true' : 'false'} class=${`ctab is-${st.key} ${on ? 'on' : ''} ${unread ? 'unread' : ''}`} onClick=${() => !on && onOpen(t.main ? null : t.resource)} title=${t.main ? t.title || label : label}>
-        ${icon}<span>${label}</span>
-      </button>`;
-    })}
-    ${onFork && html`<button class="ctab add" onClick=${onFork} aria-label="Fork conversation" title="Fork conversation"><${Icon} name="plus" /></button>`}
-  </div>`;
-}
-
 export function ChatScreen({ store, conn, uri, chat: routeChat = null, onOpenChat = () => {}, onBack, onRepair, onScan, embedded = false }) {
   // The chat to show: a fork from the address, or the session's main chat (actions go to the chat shown).
   store.selectChat(uri, routeChat);
@@ -158,18 +95,12 @@ export function ChatScreen({ store, conn, uri, chat: routeChat = null, onOpenCha
   const [menu, setMenu] = useState(false);
   const [files, setFiles] = useState(false);
   const [forkOpen, setForkOpen] = useState(false);
-  const [forking, setForking] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
   const scrollRef = useRef(null);
   const contentRef = useRef(null);
   // Follow new output while the user is at the bottom, like VS Code's chat.
   const stick = useRef(true);
   const first = useRef(true);
-  // Whether this screen is still shown (a fork that finishes after you left doesn't take you back).
-  const alive = useRef(true);
-  useEffect(() => () => {
-    alive.current = false;
-  }, []);
 
   useEffect(() => store.watchSession(uri), [uri, store]);
   const session = store.sessions.get(uri);
@@ -226,30 +157,52 @@ export function ChatScreen({ store, conn, uri, chat: routeChat = null, onOpenCha
     }
   }, [chat, chatState?.status]);
 
+  // The fork of this session being made, if any (it shows as a tab until it's there).
+  const pendingFork = store.forking(uri);
+
   /**
-   * Forks the shown chat into a new chat of the session and opens it, if you're still here (a long
-   * conversation can take a while to copy). Resolves to whether it forked.
+   * Starts forking the shown chat, from the sheet or /fork in the chat box: VS Code first copies the whole
+   * conversation, which takes a while for a long one. Nothing waits for it here (see the fork event below).
+   * True once it's on its way.
    */
-  const fork = async ({ text = '', attachments } = {}) => {
-    if (forking) return false;
-    setForking(true);
-    try {
-      const made = await store.forkChat(uri, { from: chat, text, attachments, model: store.modelFor(chat) || undefined });
-      if (!alive.current) {
-        toast('The fork is ready: it’s with its session, in the list and in the chat’s tabs.');
-        return true;
-      }
-      setForkOpen(false);
-      toast(text || attachments?.length ? 'Forked: the new chat is working on your message. The other chat goes on as before.' : 'Forked: this is the new chat. The other chat goes on as before.');
-      onOpenChat(made);
-      return true;
-    } catch (err) {
-      toast(err.message, 'err');
+  const startFork = ({ text = '', files = [], model } = {}) => {
+    const why = store.forkProblem(uri, chat);
+    if (why) {
+      toast(why, 'err');
       return false;
-    } finally {
-      if (alive.current) setForking(false);
     }
+    const message = text || (files.length ? filesOnlyText(files.map((a) => !!a.picture)) : '');
+    store.forkChat(uri, { from: chat, text: message, attachments: files.flatMap((a) => a.items), model, draft: { text, files, model } }).catch(() => {});
+    setForkOpen(false);
+    toast('Forking. Your computer first copies the conversation, which takes a while for a long one. Keep working here: the fork opens when it’s ready.');
+    return true;
   };
+
+  // What the screen is doing when a fork is there: it opens, unless you're writing or looking at something.
+  const doing = useRef(false);
+  doing.current = !!(menu || files || pageUrl || fileUri || forkOpen);
+  const composerBusy = useRef(null);
+  useEffect(() => {
+    const onFork = (e) => {
+      const d = e.detail;
+      if (d.sessionUri !== uri || d.handled) return;
+      d.handled = true;
+      if (d.error) {
+        // Only said: the sheet coming up by itself could take the keyboard from what you're writing.
+        const kept = store.forkDrafts.get(uri);
+        toast(`${d.error.message}${kept?.text?.trim() || kept?.files?.length ? ' What you wrote for it is kept: tap ⋯ → Fork conversation to try again.' : ''}`, 'err');
+        return;
+      }
+      if (doing.current || composerBusy.current?.()) {
+        toast('The fork is ready: it’s the last tab above the chat.');
+        return;
+      }
+      toast(d.message ? 'Forked: the new chat is working on your message. The other chat goes on as before.' : 'Forked: this is the new chat. The other chat goes on as before.');
+      onOpenChat(d.chat);
+    };
+    store.addEventListener('fork', onFork);
+    return () => store.removeEventListener('fork', onFork);
+  }, [uri, store]);
 
   const pin = (smooth) => {
     const el = scrollRef.current;
@@ -330,7 +283,7 @@ export function ChatScreen({ store, conn, uri, chat: routeChat = null, onOpenCha
   const waiting = waitingOn(sessionState, chat, chatState);
   // Another conversation of the session waiting for you (a fork asking while the main chat is open).
   const others = chatState ? store.othersWaiting(uri, chat) : [];
-  const tabs = threads.length > 1 || !isMain;
+  const tabs = threads.length > 1 || !isMain || !!pendingFork;
   const status = statusOf(tabs && chatState ? threadStatus({ resource: chat }, { current: chat, others, chatState, waiting }) : store.statusFor(session));
   // To the first request in the chat (the sub-agents' come at the end).
   const review = () => {
@@ -358,7 +311,7 @@ export function ChatScreen({ store, conn, uri, chat: routeChat = null, onOpenCha
       <button class="icon-btn" onClick=${() => setMenu(true)} aria-label="Session options"><${Icon} name="more" /></button>
       ${embedded && html`<button class="icon-btn" onClick=${onBack} aria-label="Close"><${Icon} name="x" /></button>`}
     </div>
-    ${tabs && html`<${ChatTabs} threads=${threads} current=${chat} statusOf=${(t) => threadStatus(t, { current: chat, others, chatState, waiting })} onOpen=${onOpenChat} onFork=${canFork ? () => setForkOpen(true) : null} />`}
+    ${tabs && html`<${ChatTabs} threads=${threads} current=${chat} statusOf=${(t) => threadStatus(t, { current: chat, others, chatState, waiting })} onOpen=${onOpenChat} onFork=${canFork ? () => setForkOpen(true) : null} forking=${pendingFork} />`}
     ${waiting > 0 && html`<button class="banner warn" onClick=${review}>
       <${Icon} name="alert-circle" /><span>${waiting === 1 ? 'The agent is waiting for you' : `${waiting} requests are waiting for you`}</span><span class="go">Review</span>
     </button>`}
@@ -393,15 +346,15 @@ export function ChatScreen({ store, conn, uri, chat: routeChat = null, onOpenCha
       ${!atBottom && chatState && html`<button class="jump" onClick=${() => { stick.current = true; pin(true); }} aria-label="Scroll to the latest message"><${Icon} name="arrow-down" /></button>`}
     </div>
     ${chatState && html`<${Composer} store=${store} conn=${conn} sessionUri=${uri} session=${session} chat=${chat} chatState=${chatState} autoFocus=${embedded}
-      draftKey=${isMain ? `draft:${uri}` : `draft:${uri}#${chat}`} onFork=${canFork ? fork : null} forking=${forking} />`}
+      draftKey=${isMain ? `draft:${uri}` : `draft:${uri}#${chat}`} onFork=${canFork ? startFork : null} busyRef=${composerBusy} />`}
     ${conn?.canBrowseFiles
       ? html`<${LinkSheet} conn=${conn} uri=${fileUri} root=${root} onClose=${() => setFileUri(null)} />`
       : html`<${FileViewer} store=${store} uri=${fileUri} onClose=${() => setFileUri(null)} />`}
     <${FilesSheet} open=${files} onClose=${() => setFiles(false)} conn=${conn} root=${root} host=${hostApp(conn?.record)} />
     <${PageSheet} conn=${conn} url=${pageUrl} host=${hostApp(conn?.record)} onClose=${() => setPageUrl(null)} />
-    ${canFork && html`<${ForkSheet} open=${forkOpen} onClose=${() => setForkOpen(false)} store=${store} chat=${chat} busy=${forking} onFork=${fork} />`}
+    ${canFork && html`<${ForkSheet} open=${forkOpen} onClose=${() => setForkOpen(false)} store=${store} conn=${conn} sessionUri=${uri} chat=${chat} onFork=${startFork} />`}
     <${SessionMenu} open=${menu} onClose=${() => setMenu(false)} store=${store} uri=${uri} session=${session} onDeleted=${onBack} onFiles=${() => setFiles(true)}
-      onFork=${canFork ? () => setForkOpen(true) : null} fork=${!isMain}
+      onFork=${canFork ? () => setForkOpen(true) : null} forking=${!!pendingFork} fork=${!isMain}
       onArchiveChat=${() => {
         try {
           store.archiveChat(chat);

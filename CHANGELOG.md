@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.13.1
+
+- **Forking a long conversation no longer looks stuck.** VS Code first copies the whole conversation into the new chat. That took about half a minute for a session that keeps 425 MB on disk, and several seconds even for a small one while VS Code is busy. The phone waited for VS Code's answer, which can come much later, so it kept showing *Forking the conversation…* although the fork was already there. Now:
+  - the fork opens as soon as VS Code lists it;
+  - while it's made, it shows as a **Forking… 0:12** tab above the chat and under its session in the list. The sheet closes at once and the chat box isn't blocked, so you can keep working;
+  - when it's ready, it opens by itself, unless you're using the chat box (something written, files, an edit of a waiting message, the microphone) or have something open: then a message says it's in the tabs, and nothing you were doing is lost. If you left the session, a message says the fork is ready;
+  - if it isn't made, a message says why, and what you wrote for it is kept: **⋯ → Fork conversation** has it. A fork that hasn't appeared after 5 minutes says so: your computer may still be making it.
+- **The fork's first message is written like any message.** It's the chat's own input: it grows with the text and goes full screen, takes photos and files and dictation, and picks the model and its options the new chat starts with. For a fork without a message, the model is set when the fork opens, unless it was used in VS Code meanwhile. What you write stays when you close the sheet.
+- Tested:
+  - Live on this computer's VS Code 1.151, while it was busy: the fork was in the session 7.5 seconds after the request, and the app had it at once. Then it was archived and deleted, with the copy of the session's data VS Code had made for it.
+  - Unit tests: a fork VS Code answers late (it's there within a second anyway) or not at all; one fork of a session at a time; what was written is kept when a fork fails and cleared when it's made; the model picked for a fork without a message, and not forced on a fork already used in VS Code.
+  - On an iPhone (WebKit), in Edge at iPhone size and on a desktop: the sheet's input (grows with the text, full screen, a file, the model and its options); Fork and send with a file; the Forking tab, and the fork opening by itself; `/fork` emptying the chat box at once; text or a file in the chat box meanwhile (the fork waits in its tab, and nothing is lost); a fork that isn't made (a message says so, no sheet comes up by itself, and the sheet has what you wrote); a model of its own; leaving the session while a fork is made.
+
 ## 0.13.0
 
 - **Fork a conversation from your phone, and do two things at once.** VS Code 1.151 can fork a session's conversation into a new chat of the same session that knows everything said so far. Now you can do it from your phone too, also while the agent is busy:

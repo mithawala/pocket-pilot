@@ -487,7 +487,8 @@ class DemoStore extends HostStore {
 
   /** Like VS Code's fork: the conversation up to the turn, in a new chat of the session that the session lists. */
   async _createChat({ channel, chat, source, initialMessage }) {
-    await new Promise((r) => setTimeout(r, 900));
+    // VS Code copies the conversation first, which takes a moment (half a minute for a very long one).
+    await new Promise((r) => setTimeout(r, 2200));
     const src = this.chatState.get(source?.chat);
     const at = src ? src.turns.findIndex((t) => t.id === source.turnId) : -1;
     if (source?.kind !== 'fork' || at < 0) throw new Error('Cannot fork: no turns to fork from');

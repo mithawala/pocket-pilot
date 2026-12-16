@@ -139,6 +139,8 @@ a { color: var(--accent); }
 .ctab.is-error svg { color: var(--err); }
 .ctab.unread { color: var(--strong); font-weight: 600; }
 .ctab.add { width: 30px; padding: 0; justify-content: center; }
+/* The fork being made: there once the computer has copied the conversation. */
+.ctab.pending { color: var(--accent); border-style: dashed; font-variant-numeric: tabular-nums; }
 .demo-banner { flex: none; display: block; padding: calc(var(--safe-top) + 5px) 12px 5px; text-align: center; font-size: 12.5px; color: #fff; background: var(--btn); text-decoration: none; }
 
 /* ---------- controls */
@@ -245,6 +247,7 @@ a.btn { text-decoration: none; }
 .srow.fork.unread .ttl { color: var(--strong); }
 .srow.fork .l2 { font-size: 12px; }
 .fgroup .srow.fork { padding-left: 62px; }
+.srow.fork.pending .ttl { color: var(--accent); }
 .bottom-bar { flex: none; padding: 8px 10px calc(var(--safe-bottom) + 8px); background: var(--bg); border-top: 1px solid var(--line); }
 .newbar { display: flex; align-items: center; gap: 10px; width: 100%; max-width: 860px; height: 46px; margin: 0 auto; padding: 0 7px 0 13px; font-size: 15px; color: var(--dim); background: var(--bg-3); border: 1px solid var(--line-2); border-radius: 10px; text-align: left; }
 .newbar:active { border-color: var(--focus); }
@@ -621,7 +624,14 @@ a.btn { text-decoration: none; }
 /* A remark above a sheet's choices (e.g. VS Code's Auto Reply answering questions in every mode). */
 .sheet-note { margin: 0 4px 10px; line-height: 1.45; }
 .fork-sheet .sheet-note { margin-bottom: 0; }
-.fork-sheet textarea { resize: vertical; min-height: 76px; line-height: 1.45; }
+/* A fork's first message, written in the chat's own input (see .composer); full screen, it fills the sheet. */
+.fork-box .composer { width: 100%; }
+.fork-box .composer.dropping { border-color: var(--focus); box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 35%, transparent); }
+.sheet.full .stack.fork-sheet > .fork-box { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.sheet.full .stack.fork-sheet > .fork-go { display: block; }
+.sheet.full .fork-box > label { display: none; }
+.sheet.full .fork-box .composer { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.sheet.full .fork-box .composer > textarea { flex: 1; min-height: 0; max-height: none; padding-right: 34px; line-height: 1.5; }
 /* A paired computer in the switcher: pick it, or rename it with the button next to it. */
 .host-pick { display: flex; align-items: center; gap: 2px; }
 .host-pick > .list-item { flex: 1; min-width: 0; }
