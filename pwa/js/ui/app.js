@@ -16,12 +16,20 @@ import { isPairingFragment, decodePairingFragment, fingerprint } from '../core/s
 import { unb64u } from '../core/bytes.js';
 import { hostLabel, defaultHostLabel, cleanHostLabel } from '../lib/format.js';
 
+/** The address of a session's chat: its main chat, or one of its other chats (a fork). */
+export function chatHash(session, chat) {
+  return `#/s/${encodeURIComponent(session)}${chat ? `/c/${encodeURIComponent(chat)}` : ''}`;
+}
+
 function parseRoute() {
   const h = location.hash.replace(/^#/, '');
-  if (h.startsWith('/s/')) return { name: 'chat', uri: decodeURIComponent(h.slice(3)) };
+  if (h.startsWith('/s/')) {
+    const [uri, c, chat] = h.slice(3).split('/');
+    return { name: 'chat', uri: decodeURIComponent(uri), chat: c === 'c' && chat ? decodeURIComponent(chat) : null };
+  }
   if (h.startsWith('/open/')) {
-    const [hostId, ...rest] = h.slice(6).split('/');
-    return { name: 'open', hostId: decodeURIComponent(hostId), uri: decodeURIComponent(rest.join('/')) };
+    const [hostId, uri, c, chat] = h.slice(6).split('/');
+    return { name: 'open', hostId: decodeURIComponent(hostId), uri: decodeURIComponent(uri || ''), chat: c === 'c' && chat ? decodeURIComponent(chat) : null };
   }
   if (h === '/settings') return { name: 'settings' };
   if (h === '/pair') return { name: 'pair' };
@@ -192,7 +200,7 @@ export class AppController extends EventTarget {
     window.addEventListener('online', () => this.active?.conn.poke());
     window.addEventListener('focus', () => this.active?.conn.poke());
     navigator.serviceWorker?.addEventListener('message', (e) => {
-      if (e.data?.type === 'open-session') this.openFromNotification(e.data.hostId, e.data.session);
+      if (e.data?.type === 'open-session') this.openFromNotification(e.data.hostId, e.data.session, typeof e.data.chat === 'string' ? e.data.chat : null);
       if (e.data?.type === 'host-address') this.moveHost(e.data.hostId, e.data.url, { fromPush: true });
     });
     this.ready = true;
@@ -341,9 +349,9 @@ export class AppController extends EventTarget {
     this._emit();
   }
 
-  async openFromNotification(hostId, session) {
+  async openFromNotification(hostId, session, chat = null) {
     if (hostId && hostId !== this.currentId && this.hosts.some((h) => h.hostId === hostId)) await this.selectHost(hostId);
-    if (session) location.hash = `#/s/${encodeURIComponent(session)}`;
+    if (session) location.hash = chatHash(session, chat);
   }
 
   async enablePush(host) {
@@ -458,9 +466,9 @@ export function App({ app }) {
   }, []);
   useEffect(() => {
     if (route.name === 'open') {
-      app.openFromNotification(route.hostId, route.uri);
+      app.openFromNotification(route.hostId, route.uri, route.chat);
     }
-  }, [route.name, route.uri]);
+  }, [route.name, route.uri, route.chat]);
 
   if (!app.ready) return html`<div class="shell"><div class="boot"><span class="spinner lg"></span></div></div>`;
   const installHint = app.installEvent ? html`<button class="btn block" style="margin-top:12px" onClick=${() => app.install()}><${Icon} name="phone" /> Install Pocket Pilot</button>` : null;
@@ -482,13 +490,13 @@ export function App({ app }) {
     // Desktop: the sessions list is a sidebar and the chat (or settings) fills the rest, like VS Code.
     const list = html`<${SessionsScreen} app=${app} host=${app.current} store=${app.active.store} conn=${app.active.conn}
       pushPrompt=${app.pushPrompt()}
-      selected=${route.name === 'chat' ? route.uri : null} newOpen=${newOpen} onNew=${() => setNewOpen(true)} onNewClose=${() => setNewOpen(false)}
-      onOpen=${(uri) => { location.hash = `#/s/${encodeURIComponent(uri)}`; }}
+      selected=${route.name === 'chat' ? route.uri : null} selectedChat=${route.name === 'chat' ? route.chat : null} newOpen=${newOpen} onNew=${() => setNewOpen(true)} onNewClose=${() => setNewOpen(false)}
+      onOpen=${(uri, chat) => { location.hash = chatHash(uri, chat); }}
       onSettings=${() => { location.hash = '#/settings'; }}
       onSwitchHost=${() => setSwitcher(true)} onScan=${() => setScanning(true)} />`;
     let main;
     if (route.name === 'chat') {
-      main = html`<${ChatScreen} key=${route.uri} store=${app.active.store} conn=${app.active.conn} uri=${route.uri} embedded=${true} onRepair=${() => app.repair(app.current)} onScan=${() => setScanning(true)} onBack=${() => { location.hash = '#/'; }} />`;
+      main = html`<${ChatScreen} key=${`${route.uri}|${route.chat || ''}`} store=${app.active.store} conn=${app.active.conn} uri=${route.uri} chat=${route.chat} onOpenChat=${(c) => location.replace(chatHash(route.uri, c))} embedded=${true} onRepair=${() => app.repair(app.current)} onScan=${() => setScanning(true)} onBack=${() => { location.hash = '#/'; }} />`;
     } else if (route.name === 'settings') {
       main = html`<${SettingsScreen} app=${app} hosts=${app.hosts} current=${app.current} onBack=${() => { location.hash = '#/'; }} onPairNew=${() => setScanning(true)} />`;
     } else {
@@ -498,12 +506,12 @@ export function App({ app }) {
   } else if (route.name === 'settings') {
     screen = html`<${SettingsScreen} app=${app} hosts=${app.hosts} current=${app.current} onBack=${() => history.length > 1 ? history.back() : (location.hash = '#/')} onPairNew=${() => setScanning(true)} />`;
   } else if (route.name === 'chat' && app.active) {
-    screen = html`<${ChatScreen} key=${route.uri} store=${app.active.store} conn=${app.active.conn} uri=${route.uri} onRepair=${() => app.repair(app.current)} onScan=${() => setScanning(true)} onBack=${() => (history.length > 1 ? history.back() : (location.hash = '#/'))} />`;
+    screen = html`<${ChatScreen} key=${`${route.uri}|${route.chat || ''}`} store=${app.active.store} conn=${app.active.conn} uri=${route.uri} chat=${route.chat} onOpenChat=${(c) => location.replace(chatHash(route.uri, c))} onRepair=${() => app.repair(app.current)} onScan=${() => setScanning(true)} onBack=${() => (history.length > 1 ? history.back() : (location.hash = '#/'))} />`;
   } else if (app.active) {
     screen = html`<${SessionsScreen} app=${app} host=${app.current} store=${app.active.store} conn=${app.active.conn}
       pushPrompt=${app.pushPrompt()}
       newOpen=${newOpen} onNew=${() => setNewOpen(true)} onNewClose=${() => setNewOpen(false)}
-      onOpen=${(uri) => { location.hash = `#/s/${encodeURIComponent(uri)}`; }}
+      onOpen=${(uri, chat) => { location.hash = chatHash(uri, chat); }}
       onSettings=${() => { location.hash = '#/settings'; }}
       onSwitchHost=${() => setSwitcher(true)} onScan=${() => setScanning(true)} />`;
   }

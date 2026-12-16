@@ -949,9 +949,16 @@ class DeviceConnection extends EventEmitter {
       }
       // A folder added to a session or a chat would open as a session folder; the app never adds one.
       if (msg.method === 'dispatchAction' && /^(session|chat)\/workingDirectory(Set|Replaced)$/.test(String(msg.params?.action?.type))) return;
+      // A chat from a device (a fork) works in its session's folders with the session's agent: folders, a
+      // workspace or an agent of its own would open more of this computer, and the app never asks for them.
+      if (msg.method === 'createChat' && isRequest && ['workingDirectories', '_meta', 'provider'].some((k) => msg.params?.[k] !== undefined)) {
+        this._sendAhp(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: "A chat started from Pocket Pilot can't have folders, a workspace or an agent of its own" } }));
+        return;
+      }
       // A message's attachments from a device: its own notes and pictures (what the app sends). Others name a
       // place on this computer (a `resource`: any file for the agent to read, or a network share to contact).
-      const sent = msg.method === 'dispatchAction' && /^chat\/(turnStarted|pendingMessageSet)$/.test(String(msg.params?.action?.type)) ? msg.params.action.message : null;
+      const action = msg.method === 'dispatchAction' ? msg.params?.action : null;
+      const sent = /^chat\/(turnStarted|pendingMessageSet)$/.test(String(action?.type)) ? action.message : msg.method === 'createChat' ? msg.params?.initialMessage : null;
       if (Array.isArray(sent?.attachments)) {
         const kept = sent.attachments.filter((a) => a?.type === 'simple' || a?.type === 'embeddedResource');
         if (kept.length !== sent.attachments.length) {
@@ -1260,6 +1267,8 @@ class DeviceConnection extends EventEmitter {
     };
     // Without read access, nothing is read (and nothing else is checked, as before).
     if (msg.method === 'resourceRead' && !o.isReadAllowed) return deny(NOT_SESSION);
+    // Metadata the app never sends with a new session (it can import another conversation into it).
+    if (msg.method === 'createSession' && msg.params?._meta !== undefined) return deny("A session started from Pocket Pilot can't carry metadata");
     if (!places) return send();
     if (msg.method === 'createSession') {
       for (const uri of [].concat(msg.params?.workingDirectories || [])) {

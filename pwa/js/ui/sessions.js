@@ -1,6 +1,7 @@
 import { html, useState, useEffect, useRef, useChange } from '../lib/ui.js';
 import { Icon, Sheet, StatusPill, Spinner, toast } from './common.js';
 import { statusOf, ago, folderName, providerLabel, filePath, hostApp, hostLabel, S, has } from '../lib/format.js';
+import { threadsOf } from '../lib/chats.js';
 import { mdPlain } from '../lib/markdown.js';
 import { ModelSheet, ModelOptionsSheet, modelChip, optionsChip, hasOptions } from './model-picker.js';
 import { AttachmentChips, GrowButton } from './composer.js';
@@ -28,7 +29,7 @@ export function projectOf(s) {
   return { key: uri || `provider:${s.provider}`, uri, name: s.project?.displayName || folderName(uri) || providerLabel(s.provider) };
 }
 
-function SessionRow({ s, onOpen, selected, inFolder }) {
+function SessionRow({ s, onOpen, selected, selectedChat = null, inFolder }) {
   const st = statusOf(s.status);
   const unread = !has(s.status, S.IsRead);
   const activity = s.activity ? mdPlain(s.activity, 100) : '';
@@ -39,12 +40,27 @@ function SessionRow({ s, onOpen, selected, inFolder }) {
   const changes = s.changes && (s.changes.additions || s.changes.deletions) ? html`<${Changes} c=${s.changes} />` : null;
   const bits = [inFolder ? null : projectOf(s).name, detail || changes].filter(Boolean);
   if (!bits.length) bits.push(providerLabel(s.provider));
-  return html`<button class=${`srow is-${st.key} ${unread ? 'unread' : ''} ${selected ? 'on' : ''}`} aria-current=${selected ? 'true' : undefined} onClick=${() => onOpen(s.resource)}>
+  // The session's forks (VS Code lists them under the session), each opening its own chat.
+  const forks = threadsOf(s).filter((c) => !c.main);
+  const on = selected && !selectedChat;
+  return html`<button class=${`srow is-${st.key} ${unread ? 'unread' : ''} ${on ? 'on' : ''}`} aria-current=${on ? 'true' : undefined} onClick=${() => onOpen(s.resource)}>
     <span class="si"><${StatusIcon} st=${st} unread=${unread} /></span>
     <span class="sb">
       <span class="l1"><span class="ttl">${s.title || 'Untitled session'}</span><span class="time">${ago(s.modifiedAt)}</span></span>
       <span class="l2">${bits.map((b, i) => html`${i ? ' · ' : ''}${b}`)}</span>
     </span>
+  </button>
+  ${forks.map((c) => html`<${ForkRow} key=${c.resource} c=${c} selected=${selected && selectedChat === c.resource} onOpen=${() => onOpen(s.resource, c.resource)} />`)}`;
+}
+
+/** A fork of a session, under it in the list: its title and what it's doing. */
+function ForkRow({ c, selected, onOpen }) {
+  const st = statusOf(typeof c.status === 'number' ? c.status : S.Idle);
+  const unread = typeof c.status === 'number' && !has(c.status, S.IsRead);
+  const what = st.key === 'input' ? html` · <span class="st-input">Needs input</span>` : st.key === 'running' ? html` · <span class="st-running">Working…</span>` : st.key === 'error' ? html` · <span class="st-error">Error</span>` : '';
+  return html`<button class=${`srow fork is-${st.key} ${unread ? 'unread' : ''} ${selected ? 'on' : ''}`} aria-current=${selected ? 'true' : undefined} onClick=${onOpen} aria-label=${`Fork: ${c.title || 'Fork'}`}>
+    <span class="si">${st.key === 'idle' && !unread ? html`<${Icon} name="branch" />` : html`<${StatusIcon} st=${st} unread=${unread} />`}</span>
+    <span class="sb"><span class="l1"><span class="ttl">${c.title || 'Fork'}</span></span><span class="l2">Fork${what}</span></span>
   </button>`;
 }
 
@@ -72,7 +88,7 @@ function readPref(key, fallback) {
   }
 }
 
-function FolderGroup({ g, closed, onToggle, onOpen, selected }) {
+function FolderGroup({ g, closed, onToggle, onOpen, selected, selectedChat }) {
   return html`<div class="fgroup">
     <button class=${`fhead ${closed ? 'closed' : ''}`} aria-expanded=${!closed} onClick=${onToggle} title=${g.uri ? filePath(g.uri) : g.name}>
       <span class="chev"><${Icon} name="down" /></span>
@@ -82,7 +98,7 @@ function FolderGroup({ g, closed, onToggle, onOpen, selected }) {
       ${g.running > 0 && html`<span class="fbadge is-running" title=${`${g.running} working`}><span class="spinner"></span>${g.running}</span>`}
       <span class="fcount">${g.items.length}</span>
     </button>
-    ${!closed && g.items.map((s) => html`<${SessionRow} key=${s.resource} s=${s} onOpen=${onOpen} selected=${s.resource === selected} inFolder=${true} />`)}
+    ${!closed && g.items.map((s) => html`<${SessionRow} key=${s.resource} s=${s} onOpen=${onOpen} selected=${s.resource === selected} selectedChat=${selectedChat} inFolder=${true} />`)}
   </div>`;
 }
 
@@ -349,7 +365,7 @@ export function ConnectionBanner({ conn, store, onRepair, onScan }) {
   return html`<div class="banner warn"><${Spinner} /><span>Computer offline — retrying. ${conn.detail ? `(${conn.detail})` : ''}${rescan ? ' New address? Scan its QR code again: you stay paired.' : ''}</span>${rescan && html`<button onClick=${onScan}>Scan</button>`}<button onClick=${() => conn.poke()}>Retry</button></div>`;
 }
 
-export function SessionsScreen({ app, host, store, conn, onOpen, onSettings, onSwitchHost, onScan, pushPrompt, selected, newOpen, onNew, onNewClose }) {
+export function SessionsScreen({ app, host, store, conn, onOpen, onSettings, onSwitchHost, onScan, pushPrompt, selected, selectedChat = null, newOpen, onNew, onNewClose }) {
   // Session and chat state can correct a session's status (see HostStore.statusFor).
   const correctable = (s) => !!s && ((s.status & 31) === S.Error || has(s.status, S.Input));
   useChange(store, (d) => d.kind === 'sessions' || d.kind === 'status' || d.kind === 'root'
@@ -369,7 +385,7 @@ export function SessionsScreen({ app, host, store, conn, onOpen, onSettings, onS
     localStorage.setItem('pp:collapsedFolders', JSON.stringify([...next].slice(-200)));
   };
   const list = store.sortedSessions();
-  const filtered = q ? list.filter((s) => `${s.title} ${projectOf(s).name} ${folderName(s.workingDirectories?.[0])}`.toLowerCase().includes(q.toLowerCase())) : list;
+  const filtered = q ? list.filter((s) => `${s.title} ${projectOf(s).name} ${folderName(s.workingDirectories?.[0])} ${threadsOf(s).filter((c) => !c.main).map((c) => c.title).join(' ')}`.toLowerCase().includes(q.toLowerCase())) : list;
   const groups = [];
   if (groupBy === 'recent') {
     const needs = filtered.filter((s) => has(s.status, S.Input));
@@ -405,9 +421,9 @@ export function SessionsScreen({ app, host, store, conn, onOpen, onSettings, onS
           ${!store.sessionsLoaded && online && html`<div class="empty"><${Spinner} lg />${store.slowSessions && html`<p>${copilotHost ? 'The GitHub Copilot app' : 'VS Code'} is taking a while to list your sessions. Still asking…</p>`}</div>`}
           ${groups.map(([title, items]) => items.length > 0 && html`<div key=${title}>
             <div class="group-title">${title}</div>
-            ${items.map((s) => html`<${SessionRow} key=${s.resource} s=${s} onOpen=${onOpen} selected=${s.resource === selected} />`)}
+            ${items.map((s) => html`<${SessionRow} key=${s.resource} s=${s} onOpen=${onOpen} selected=${s.resource === selected} selectedChat=${selectedChat} />`)}
           </div>`)}
-          ${folders.map((g) => html`<${FolderGroup} key=${g.key} g=${g} closed=${!q && collapsed.has(g.key)} onToggle=${() => toggleFolder(g.key)} onOpen=${onOpen} selected=${selected} />`)}
+          ${folders.map((g) => html`<${FolderGroup} key=${g.key} g=${g} closed=${!q && collapsed.has(g.key)} onToggle=${() => toggleFolder(g.key)} onOpen=${onOpen} selected=${selected} selectedChat=${selectedChat} />`)}
           ${store.sessionsLoaded && !filtered.length && html`<div class="empty">${q ? 'No matching sessions.' : copilotHost ? `No open chats yet. Chats you use in the GitHub Copilot app or CLI on this computer show up here${canCreate ? ', or start one below.' : '.'}` : 'No sessions yet. Start one below.'}</div>`}
         </div>
       </div>

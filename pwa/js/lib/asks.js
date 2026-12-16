@@ -3,6 +3,7 @@
 // other way, say), which would leave "The agent is waiting for you" on screen while the agent
 // carries on. So the latest signal wins: once the model writes or thinks again after a request, or
 // a tool of the same MCP server runs again after a sign-in, that request is over.
+import { threadOf, threadsOf } from './chats.js';
 
 const TOOL_ASKS = ['pending-confirmation', 'pending-result-confirmation', 'auth-required'];
 
@@ -59,29 +60,50 @@ function askKey(chat, toolCall, id, signIn = toolCall?.status === 'auth-required
 const reportedAsks = (sessionState) => (sessionState?.inputNeeded || []).filter((r) => r.kind !== 'toolClientExecution');
 const isSignIn = (r) => r.kind === 'toolAuthentication' || r.toolCall?.status === 'auth-required';
 
+/** The PC's reported requests of one conversation: the chat's own and its sub-agents' (see threadOf). */
+function familyAsks(sessionState, chatUri) {
+  const thread = threadOf(sessionState, chatUri);
+  return reportedAsks(sessionState).filter((r) => threadOf(sessionState, r.chat) === thread);
+}
+
 /**
- * How many requests a session is waiting on: the open ones in the chat this app follows, plus the
- * ones the PC reports for its other chats (sub-agents), which this app doesn't load.
+ * How many requests the conversation this app follows waits on: the open ones in its chat, plus the
+ * ones the PC reports for its sub-agents, which this app doesn't load. Another conversation of the
+ * session (a fork) waits on its own (see otherThreadsWaiting).
  */
 export function waitingOn(sessionState, chatUri, chatState) {
   const keys = new Set();
   for (const p of chatState ? openAsks(chatState.activeTurn) : []) keys.add(askKey(chatUri, p.toolCall, p.request?.id));
-  for (const r of reportedAsks(sessionState)) {
+  for (const r of familyAsks(sessionState, chatUri)) {
     if (!chatState || r.chat !== chatUri) keys.add(askKey(r.chat, r.toolCall, r.request?.id ?? r.id, isSignIn(r)));
   }
   return keys.size;
 }
 
 /**
- * The requests of the session's sub-agents, as cards for the chat: each approval and question on its
- * own (with the sub-agent's chat, where the answer goes), and each MCP server's sign-in once, with the
- * calls waiting on it. A sign-in the open chat already shows isn't repeated.
+ * The session's other conversations that wait for the user (a fork asking for an approval while the
+ * main chat is open), by what the PC reports for each and its sub-agents.
+ */
+export function otherThreadsWaiting(sessionState, chatUri) {
+  const mine = threadOf(sessionState, chatUri);
+  const counts = new Map();
+  for (const r of reportedAsks(sessionState)) {
+    const t = threadOf(sessionState, r.chat);
+    if (t && t !== mine) counts.set(t, (counts.get(t) || 0) + 1);
+  }
+  return threadsOf(sessionState).filter((c) => counts.has(c.resource)).map((c) => ({ chat: c.resource, title: c.title, main: c.main, count: counts.get(c.resource) }));
+}
+
+/**
+ * The requests of the followed conversation's sub-agents, as cards for the chat: each approval and
+ * question on its own (with the sub-agent's chat, where the answer goes), and each MCP server's sign-in
+ * once, with the calls waiting on it. A sign-in the open chat already shows isn't repeated.
  */
 export function subagentAsks(sessionState, chatUri, chatState) {
   const shown = new Set(openAsks(chatState?.activeTurn).filter((p) => p.toolCall?.status === 'auth-required').map((p) => signInKey(p.toolCall)));
   const cards = [];
   const signIns = new Map();
-  for (const r of reportedAsks(sessionState)) {
+  for (const r of familyAsks(sessionState, chatUri)) {
     if (r.chat === chatUri) continue;
     if (isSignIn(r)) {
       const key = signInKey(r.toolCall);

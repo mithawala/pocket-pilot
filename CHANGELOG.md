@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.13.0
+
+- **Fork a conversation from your phone, and do two things at once.** VS Code 1.151 can fork a session's conversation into a new chat of the same session that knows everything said so far. Now you can do it from your phone too, also while the agent is busy:
+  - Tap **⋯ → Fork conversation**, or type `/fork` in the chat box. Add what the new chat should do (in the sheet, or `/fork write the docs`) and it starts on it right away, with the chat's model and the files you attached.
+  - The fork starts from the last finished answer: what the agent is doing right now isn't part of it. Both chats then work at the same time, in the same folder on your computer. Give them different tasks: two chats that change the same files can get in each other's way.
+  - **Tabs at the top of the chat** show the session's chats, **Main chat** and its forks, each with what it's doing. **+** forks again. Switching tabs doesn't fill up Back: Back still leaves the session.
+  - **The session list shows each fork under its session**, with its own status and unread dot. A tap opens it.
+  - **A banner tells you when another chat of the session needs you**, with **Open**.
+  - Each chat keeps its own draft. **⋯ → Archive this fork** puts a fork away, in VS Code too.
+  - VS Code names a fork *Forked: …*, then gives it a title of its own a moment later.
+  - The app offers forking only where your computer's agent can fork (VS Code 1.151 and later). The GitHub Copilot app's chats can't be forked from the phone yet.
+- **Notifications say which chat.** A fork that finishes or needs you notifies on its own (*⑂ Fix the tests: …*), also while the main chat still works, and so does the main chat finishing while a fork works. A tap opens that chat. A session shows as working while any of its chats works, even when the host reports an old sub-agent's error.
+- **A fork's requests stay in the fork.** Before, every other chat of a session counted as a sub-agent of the main one, so a fork's approvals and questions would have shown at the end of the main chat. Now each chat shows its own requests and its sub-agents'. A side question belongs to the chat it was asked in.
+- **Security:**
+  - A chat started from a device can't have folders, a workspace or an agent of its own; the app never asks for one. Before, a device could ask VS Code for a chat that works in a folder of its choice.
+  - The first message sent with a new chat carries only the device's own notes and pictures, like any message from a device.
+  - A new session from a device can't carry metadata, which can bring another conversation into it.
+- Tested:
+  - Live on this computer's VS Code 1.151 (protocol 1.1.0), with the app's own code, on a small idle session:
+    - the fork was in the session about a second after the request, with the conversation (new turn ids, the same times), as a tab and under its session;
+    - VS Code gave it a title of its own a second later;
+    - archiving it took it out of the tabs and the list;
+    - then it was deleted, with the copy of the session's data VS Code had made for it.
+  - Unit tests:
+    - which chat a sub-agent or a side question belongs to, also in sessions from before forks and with parents that point at each other;
+    - the address of a new chat, in both shapes VS Code uses;
+    - each chat's own requests, and another chat that waits;
+    - a session that works while its fork does;
+    - the request VS Code gets for a fork and for a fork with a first message; a refused fork; one that never appears;
+    - sending to the chat that's shown; a fork removed on the computer;
+    - notifications for the fork or the main chat, once each, and as before for a session with one chat; a session the host reports as failed (an old sub-agent) tells once, for the fork, when its fork finishes or fails, whichever view of the session comes first;
+    - the relay refusing a chat with folders, a workspace or an agent of its own, and a session with metadata, and keeping only a first message's own attachments;
+    - the demo's fork.
+  - On an iPhone (WebKit), in Edge at iPhone size and on a desktop: the fork under its session; opening it (tabs, its own history); tabs that don't fill up Back; Fork conversation with a first message; `/fork`; another chat that needs you; Archive this fork; leaving while a fork is made (you stay where you went, and the app says where the fork is); nothing wider than the screen.
+
 ## 0.12.0
 
 - **Go up from a session's folder to the rest of your computer.** In **Files → Folders**, the path now starts at the top of the drive (`C: › Users › you › Downloads › Repositories`), and the folder with the arrow next to it goes up a folder. Tap any folder in the path to jump there. Agents often save things outside the session's folder, in your Downloads or another project, and those now open like the session's folder: browse them, see a picture or a video, download and save. **Back to …** takes you back to the session's folder.

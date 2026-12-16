@@ -137,23 +137,24 @@ self.addEventListener('push', (event) => {
       requireInteraction: urgent,
       vibrate: urgent ? [90, 50, 90] : [60],
       timestamp: data.ts || Date.now(),
-      data: { hostId: data.hostId, session: data.session },
+      data: { hostId: data.hostId, session: data.session, chat: typeof data.chat === 'string' ? data.chat : null },
     });
   })());
 });
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const { hostId, session } = event.notification.data || {};
+  const { hostId, session, chat } = event.notification.data || {};
   event.waitUntil((async () => {
     const all = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     const client = all.find((c) => c.url.startsWith(self.registration.scope));
     if (client) {
       await client.focus();
-      client.postMessage({ type: 'open-session', hostId, session });
+      client.postMessage({ type: 'open-session', hostId, session, chat });
       return;
     }
-    const target = hostId && session ? `./#/open/${encodeURIComponent(hostId)}/${encodeURIComponent(session)}` : './';
+    // A fork of the session opens as its own chat.
+    const target = hostId && session ? `./#/open/${encodeURIComponent(hostId)}/${encodeURIComponent(session)}${chat ? `/c/${encodeURIComponent(chat)}` : ''}` : './';
     await self.clients.openWindow(target);
   })());
 });

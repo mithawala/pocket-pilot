@@ -389,19 +389,23 @@ async function boot(log, cleanups) {
   monitor.start();
   cleanups.push(() => monitor.stop());
 
-  async function notify({ kind, session }) {
+  async function notify({ kind, session, chat }) {
     const n = settings().notify || {};
     if ((kind === 'input' && n.input === false) || (kind === 'done' && n.done === false) || (kind === 'error' && n.error === false)) return;
-    const key = `${kind}:${session.resource}`;
+    // A fork of the session notifies on its own (its own key and tag), the main chat as the session.
+    const named = monitor.forkOf(session.resource, chat);
+    const key = `${kind}:${session.resource}${named ? `:${named.chat}` : ''}`;
     if (Date.now() - (lastNotified.get(key) || 0) < 15000) return;
     lastNotified.set(key, Date.now());
     const devices = store.list().filter((d) => d.push && !relay.isDeviceVisible(d.id));
     if (!devices.length) return;
-    const detail = kind === 'input' ? await monitor.describeInput(session.resource) : kind === 'done' ? await monitor.describeDone(session.resource) : { text: 'The session stopped with an error.' };
+    const detail = kind === 'input' ? await monitor.describeInput(session.resource, chat) : kind === 'done' ? await monitor.describeDone(session.resource, chat) : { text: named ? 'This chat stopped with an error.' : 'The session stopped with an error.' };
+    const fork = kind === 'input' ? monitor.forkOf(session.resource, detail.thread) : named;
     const icon = { input: '🔔', done: '✅', error: '⚠️' }[kind];
     await pushTo(devices, {
-      v: 1, kind, title: `${icon} ${session.title || 'Copilot session'}`, body: detail.text, session: session.resource,
-      hostId: identity.hostId, tag: `${identity.hostId}:${session.resource}`, ts: Date.now(),
+      v: 1, kind, title: `${icon} ${session.title || 'Copilot session'}`, body: fork ? `⑂ ${fork.title || 'Fork'}: ${detail.text}` : detail.text, session: session.resource,
+      ...(fork ? { chat: fork.chat } : {}),
+      hostId: identity.hostId, tag: `${identity.hostId}:${session.resource}${fork ? `:${fork.chat}` : ''}`, ts: Date.now(),
     }, kind === 'input' ? { urgency: 'high', ttl: 3600 } : { urgency: 'normal', ttl: 900 });
   }
 

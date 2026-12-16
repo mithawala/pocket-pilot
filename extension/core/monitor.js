@@ -23,11 +23,48 @@ function loadAhp() {
 }
 
 const ACTIVITY = 31;
+const THREAD_KINDS = new Set(['user', 'fork']);
+const PART_OF = new Set(['tool', 'sideChat']);
+
+/** The main chat of a session (its summary or state). */
+function mainChatOf(s) {
+  return s?.defaultChat || (Array.isArray(s?.chats) ? s.chats[0]?.resource : null) || null;
+}
 
 /**
- * A session's real state for people: its main chat's activity, promoting "needs input" from any chat.
- * The protocol also promotes an error from *any* chat (for example a sub-agent that failed long ago)
- * to the whole session, which would show a working session as failed.
+ * The conversations of a session people work in (VS Code lists them under the session): the main chat,
+ * and chats forked from it or started next to it. Not sub-agents or side questions, which belong to the
+ * chat they came from. Same rule as the app (pwa/js/lib/chats.js).
+ */
+function threadsOf(s) {
+  const main = mainChatOf(s);
+  const chats = Array.isArray(s?.chats) ? s.chats.filter((c) => c && typeof c.resource === 'string') : [];
+  return chats.filter((c) => c.resource === main || (THREAD_KINDS.has(c.origin?.kind) && c.interactivity !== 'hidden'));
+}
+
+/** The conversation a chat belongs to: itself, or for a sub-agent or side question the one it came from. */
+function threadOf(s, chat) {
+  const main = mainChatOf(s);
+  const byUri = new Map((Array.isArray(s?.chats) ? s.chats : []).filter((c) => c && typeof c.resource === 'string').map((c) => [c.resource, c]));
+  const seen = new Set();
+  let cur = chat;
+  while (cur && !seen.has(cur)) {
+    if (cur === main) return main;
+    seen.add(cur);
+    const c = byUri.get(cur);
+    if (!c) return main;
+    if (THREAD_KINDS.has(c.origin?.kind) && c.interactivity !== 'hidden') return cur;
+    if (!PART_OF.has(c.origin?.kind) || typeof c.origin.chat !== 'string') return main;
+    cur = c.origin.chat;
+  }
+  return main;
+}
+
+/**
+ * A session's real state for people: its main chat's activity, "working" while another of its
+ * conversations works (a fork), and "needs input" from any chat. The protocol also promotes an error
+ * from *any* chat (for example a sub-agent that failed long ago) to the whole session, which would show
+ * a working session as failed.
  */
 function effectiveStatus(raw, state) {
   const chats = state?.chats || [];
@@ -35,8 +72,39 @@ function effectiveStatus(raw, state) {
   const main = chats.find((c) => c.resource === state.defaultChat) || [...chats].sort((a, b) => String(b.modifiedAt).localeCompare(String(a.modifiedAt)))[0];
   if (!main || typeof main.status !== 'number') return raw;
   let activity = main.status & ACTIVITY;
+  const working = (c) => c !== main && typeof c.status === 'number' && (c.status & BIT.InProgress) === BIT.InProgress && THREAD_KINDS.has(c.origin?.kind) && c.interactivity !== 'hidden';
+  if (chats.some(working)) activity = BIT.InProgress;
   if (chats.some((c) => typeof c.status === 'number' && (c.status & BIT.Input) === BIT.Input)) activity = BIT.Input;
   return (raw & ~ACTIVITY) | (activity || BIT.Idle);
+}
+
+/**
+ * What a status change means for a person: input, error or done (a turn that ended well), or null. Archived
+ * sessions and chats don't notify.
+ */
+function transitionKind(a, b) {
+  if (a === b || typeof b !== 'number' || has(b, BIT.IsArchived)) return null;
+  if (!has(a || 0, BIT.Input) && has(b, BIT.Input)) return 'input';
+  if (!has(a || 0, BIT.Error) && has(b, BIT.Error)) return 'error';
+  if (has(a || 0, BIT.InProgress) && !has(b, BIT.InProgress) && has(b, BIT.Idle)) return 'done';
+  return null;
+}
+
+/**
+ * The conversations of a session whose own status moved between two summaries of it (VS Code sends
+ * each chat's status with the session): [{chat, kind, main}]. Archived ones don't count.
+ */
+function threadMoves(before, after) {
+  if (!Array.isArray(before?.chats) || !Array.isArray(after?.chats) || before.chats === after.chats) return [];
+  const main = mainChatOf(after);
+  const was = new Map(before.chats.filter((c) => c && typeof c.resource === 'string').map((c) => [c.resource, c.status]));
+  const out = [];
+  for (const c of threadsOf(after)) {
+    if (c.archived === true || typeof c.status !== 'number') continue;
+    const kind = transitionKind(was.get(c.resource), c.status);
+    if (kind) out.push({ chat: c.resource, kind, main: c.resource === main, status: c.status });
+  }
+  return out;
 }
 
 /** Plain text from AHP StringOrMarkdown. */
@@ -78,6 +146,8 @@ class SessionMonitor extends EventEmitter {
     this.tracked = new Map();
     this.effective = new Map();
     this.pushed = new Map();
+    // The status each conversation of a session was last seen at (session -> chat -> status), see _fresh.
+    this.chatSeen = new Map();
   }
 
   start() {
@@ -147,8 +217,10 @@ class SessionMonitor extends EventEmitter {
       this.defaultDirectory = init.defaultDirectory;
       const { items } = await client.request('listSessions', { channel: 'ahp-root://' });
       this.sessions = new Map(items.map((s) => [s.resource, s]));
+      this.chatSeen.clear();
       for (const s of items) {
         this.effective.set(s.resource, s.status);
+        this._see(s.resource, s);
         this._maybeTrack(s);
       }
       this._setConnected(true);
@@ -174,6 +246,7 @@ class SessionMonitor extends EventEmitter {
     if (event.type === 'sessionAdded') {
       this.sessions.set(p.summary.resource, p.summary);
       this.effective.set(p.summary.resource, this.statusFor(p.summary.resource, p.summary.status));
+      this._see(p.summary.resource, p.summary);
       this._maybeTrack(p.summary);
       this.emit('sessions');
     } else if (event.type === 'sessionRemoved') {
@@ -181,13 +254,14 @@ class SessionMonitor extends EventEmitter {
       this._untrack(p.session);
       this.effective.delete(p.session);
       this.pushed.delete(p.session);
+      this.chatSeen.delete(p.session);
       this.emit('sessions');
     } else if (event.type === 'sessionSummaryChanged') {
       const prev = this.sessions.get(p.session);
       const next = { ...(prev || { resource: p.session }), ...p.changes };
       this.sessions.set(p.session, next);
       this._maybeTrack(next);
-      this._settle(p.session, next);
+      this._settle(p.session, next, prev ? { before: prev, after: next } : undefined);
       this.emit('sessions');
     } else if (event.type === 'action' && channel === 'ahp-root://' && p.action?.type === 'root/agentsChanged') {
       this._setAgents(p.action.agents || []);
@@ -200,13 +274,14 @@ class SessionMonitor extends EventEmitter {
         return;
       }
       if (typeof p.serverSeq === 'number' && p.serverSeq <= t.fromSeq) return;
+      const was = t.state;
       try {
         t.state = this.sessionReducer(t.state, p.action);
       } catch {
         return;
       }
       const s = this.sessions.get(channel);
-      if (s) this._settle(channel, s);
+      if (s) this._settle(channel, s, { before: was, after: t.state });
     }
   }
 
@@ -227,11 +302,16 @@ class SessionMonitor extends EventEmitter {
     return status === summary.status ? summary : { ...summary, status };
   }
 
-  _settle(uri, summary) {
+  /**
+   * `change`: two views of the session just before and after this change (its summaries, or its states
+   * when tracked), whose chats' statuses show which conversation moved.
+   */
+  _settle(uri, summary, change) {
     const next = this.statusFor(uri, summary.status);
     const prev = this.effective.get(uri);
     this.effective.set(uri, next);
-    if (prev !== undefined && prev !== next) this._detect({ ...summary, status: prev }, { ...summary, status: next });
+    if (prev !== undefined && prev !== next) this._detect({ ...summary, status: prev }, { ...summary, status: next }, change);
+    else if (change) this._detect(null, { ...summary, status: next }, change);
     // Clients only see summary changes: tell them when the corrected status moves on its own.
     if (this.tracked.get(uri)?.state && this.pushed.get(uri) !== next) {
       this.pushed.set(uri, next);
@@ -272,7 +352,8 @@ class SessionMonitor extends EventEmitter {
       t.pending = [];
       t.state = state;
       const s = this.sessions.get(uri);
-      if (s) this._settle(uri, s);
+      // The list's view of its chats, then its state's: what moved between them is what the state adds.
+      if (s) this._settle(uri, s, state ? { before: s, after: state } : undefined);
     }).catch(() => {
       if (this.tracked.get(uri) === t) this.tracked.delete(uri);
     });
@@ -284,16 +365,55 @@ class SessionMonitor extends EventEmitter {
     this.client?.unsubscribe(uri).catch(() => {});
   }
 
-  _detect(prev, next) {
-    const a = prev.status;
-    const b = next.status;
-    if (a === b || typeof b !== 'number') return;
-    if (has(b, BIT.IsArchived)) return;
-    let kind = null;
-    if (!has(a, BIT.Input) && has(b, BIT.Input)) kind = 'input';
-    else if (!has(a, BIT.Error) && has(b, BIT.Error)) kind = 'error';
-    else if (has(a, BIT.InProgress) && !has(b, BIT.InProgress) && has(b, BIT.Idle)) kind = 'done';
-    if (kind) this.emit('transition', { kind, session: next });
+  /**
+   * Notifies of a session's status change (`prev` null: it didn't change). In a session with more than one
+   * conversation (a fork), each conversation's own change notifies: the main chat finishing while a fork
+   * works, a fork finishing or failing while the main chat works. "Done" and "error" there are each chat's
+   * own: one the session shows but no chat made (the session stops working because a fork failed) isn't
+   * told. Each chat's change is told once, whichever view of the session (`change`) shows it first.
+   */
+  _detect(prev, next, change) {
+    const kind = prev ? transitionKind(prev.status, next.status) : null;
+    const multi = !!change && (threadsOf(change.before).length > 1 || threadsOf(change.after).length > 1);
+    const moves = change ? threadMoves(change.before, change.after) : [];
+    // In a session with forks, only what wasn't told yet (the other view may have shown it already). What
+    // each chat is at is remembered for every session, so it's right when a session gets its first fork.
+    const fresh = change ? this._fresh(next.resource, moves, change.after, multi) : moves;
+    const named = kind ? (fresh.find((m) => m.kind === kind && m.main) || fresh.find((m) => m.kind === kind))?.chat : undefined;
+    // Whether this view shows every conversation's status (hosts before forks may not).
+    const shown = multi && threadsOf(change.after).every((c) => typeof c.status === 'number');
+    if (kind && !(shown && kind !== 'input' && !named)) this.emit('transition', { kind, session: next, ...(named ? { chat: named } : {}) });
+    if (multi) for (const m of fresh) if (!(m.kind === kind && m.chat === named)) this.emit('transition', { kind: m.kind, session: next, chat: m.chat });
+  }
+
+  /**
+   * The moves of a session's conversations not told yet (`filter`: in a session with forks): the root list
+   * and a tracked session's state both show a chat's status, so the same change can come twice. Remembers
+   * what each chat was last seen at.
+   */
+  _fresh(session, moves, after, filter = true) {
+    const seen = this.chatSeen.get(session);
+    const out = filter && seen ? moves.filter((m) => seen.get(m.chat) !== m.status) : moves;
+    this._see(session, after);
+    return out;
+  }
+
+  /** Remembers the status each conversation of a session has in this view of it (see _fresh). */
+  _see(session, view) {
+    let seen = this.chatSeen.get(session);
+    for (const c of threadsOf(view)) {
+      if (typeof c.status !== 'number') continue;
+      if (!seen) this.chatSeen.set(session, (seen = new Map()));
+      seen.set(c.resource, c.status);
+    }
+  }
+
+  /** A conversation of a session other than its main chat (a fork), with its title; null for the main chat. */
+  forkOf(sessionUri, chat) {
+    const s = this.sessions.get(sessionUri);
+    if (!chat || !s || chat === mainChatOf(s)) return null;
+    const c = threadsOf(s).find((t) => t.resource === chat);
+    return c ? { chat, title: c.title || '' } : null;
   }
 
   /** Temporarily subscribes to a channel to read its snapshot (tracked sessions are read in place). */
@@ -326,42 +446,47 @@ class SessionMonitor extends EventEmitter {
     return !(size > MAX_PEEK_STORE_BYTES);
   }
 
-  /** Human text describing why a session is blocked. */
-  async describeInput(sessionUri) {
+  /**
+   * Human text describing why a session is blocked. `chat`: the conversation that asks (a fork), whose
+   * requests come first. `thread` in the answer: the conversation the request is in (see threadOf).
+   */
+  async describeInput(sessionUri, chat) {
     const st = await this._peek(sessionUri);
-    let req = st?.inputNeeded?.[0];
+    const asks = st?.inputNeeded || [];
+    const mine = chat ? threadOf(st, chat) : null;
+    let req = (mine && asks.find((r) => threadOf(st, r.chat) === mine)) || asks[0];
     if (!req && this._canPeekChat(sessionUri)) {
-      // Some hosts do not maintain the session-level roll-up: look at the default chat's active turn.
-      const chat = st?.defaultChat || st?.chats?.[0]?.resource;
-      const cs = chat ? await this._peek(chat) : null;
+      // Some hosts do not maintain the session-level roll-up: look at the chat's active turn.
+      const c = chat || mainChatOf(st);
+      const cs = c ? await this._peek(c) : null;
       for (const p of cs?.activeTurn?.responseParts || []) {
-        if (p.kind === 'toolCall' && ['pending-confirmation', 'pending-result-confirmation'].includes(p.toolCall.status)) req = { kind: 'toolConfirmation', toolCall: p.toolCall, chat };
-        else if (p.kind === 'inputRequest' && !p.response) req = { kind: 'chatInput', request: p.request, chat };
+        if (p.kind === 'toolCall' && ['pending-confirmation', 'pending-result-confirmation'].includes(p.toolCall.status)) req = { kind: 'toolConfirmation', toolCall: p.toolCall, chat: c };
+        else if (p.kind === 'inputRequest' && !p.response) req = { kind: 'chatInput', request: p.request, chat: c };
       }
     }
-    if (!req) return { text: 'The agent is waiting for you.' };
+    const thread = req ? threadOf(st, req.chat) || undefined : chat;
+    if (!req) return { text: 'The agent is waiting for you.', thread };
     if (req.kind === 'toolConfirmation') {
       const tc = req.toolCall || {};
       const title = plain(tc.confirmationTitle, 60) || tc.displayName || 'Approve tool';
-      return { text: `${title}: ${plain(tc.invocationMessage, 160) || tc.toolName}`, chat: req.chat, kind: 'tool' };
+      return { text: `${title}: ${plain(tc.invocationMessage, 160) || tc.toolName}`, chat: req.chat, kind: 'tool', thread };
     }
     if (req.kind === 'chatInput') {
       const q = req.request?.questions?.[0];
-      return { text: plain(req.request?.message || q?.title || q?.message, 180) || 'The agent has a question for you.', chat: req.chat, kind: 'question' };
+      return { text: plain(req.request?.message || q?.title || q?.message, 180) || 'The agent has a question for you.', chat: req.chat, kind: 'question', thread };
     }
-    if (req.kind === 'toolAuthentication') return { text: `Sign-in required for ${req.toolCall?.displayName || 'a tool'}.`, chat: req.chat, kind: 'auth' };
-    return { text: 'The agent is waiting for you.', chat: req.chat };
+    if (req.kind === 'toolAuthentication') return { text: `Sign-in required for ${req.toolCall?.displayName || 'a tool'}.`, chat: req.chat, kind: 'auth', thread };
+    return { text: 'The agent is waiting for you.', chat: req.chat, thread };
   }
 
-  /** Last assistant sentence of the most recent turn. */
-  async describeDone(sessionUri) {
-    const st = await this._peek(sessionUri);
-    const chat = st?.defaultChat || st?.chats?.[0]?.resource;
-    if (!chat || !this._canPeekChat(sessionUri)) return { text: 'Finished.', chat };
-    const cs = await this._peek(chat);
+  /** Last assistant sentence of the most recent turn of a conversation (`chat`; the main chat by default). */
+  async describeDone(sessionUri, chat) {
+    const target = chat || mainChatOf(await this._peek(sessionUri));
+    if (!target || !this._canPeekChat(sessionUri)) return { text: 'Finished.', chat: target };
+    const cs = await this._peek(target);
     const turn = cs?.turns?.[cs.turns.length - 1];
     const md = turn ? [...turn.responseParts].reverse().find((p) => p.kind === 'markdown' && p.content?.trim()) : null;
-    return { text: md ? plain(md.content, 220) : 'Finished.', chat };
+    return { text: md ? plain(md.content, 220) : 'Finished.', chat: target };
   }
 
   counts() {
@@ -384,4 +509,4 @@ class SessionMonitor extends EventEmitter {
   }
 }
 
-module.exports = { SessionMonitor, plain, BIT, effectiveStatus, MAX_PEEK_STORE_BYTES };
+module.exports = { SessionMonitor, plain, BIT, effectiveStatus, threadOf, threadsOf, MAX_PEEK_STORE_BYTES };

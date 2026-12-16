@@ -918,26 +918,30 @@ class PocketPilotService {
 
   // ------------------------------------------------------------------ notifications
 
-  async _notify({ kind, session }) {
+  async _notify({ kind, session, chat }) {
     const s = settings();
     if ((kind === 'input' && !s.notifyInput) || (kind === 'done' && !s.notifyDone) || (kind === 'error' && !s.notifyErrors)) return;
     const winState = vscode.window.state;
     if (s.skipWhileActive && (winState.active ?? winState.focused)) return;
-    const key = `${kind}:${session.resource}`;
+    // A fork of the session notifies on its own (its own key and tag), the main chat as the session.
+    const named = this.monitor.forkOf(session.resource, chat);
+    const key = `${kind}:${session.resource}${named ? `:${named.chat}` : ''}`;
     if (Date.now() - (this.lastNotified.get(key) || 0) < 15000) return;
     this.lastNotified.set(key, Date.now());
     const devices = this.store.list().filter((d) => d.push && !(this.relay && this.relay.isDeviceVisible(d.id)));
     if (!devices.length) return;
-    const detail = kind === 'input' ? await this.monitor.describeInput(session.resource) : kind === 'done' ? await this.monitor.describeDone(session.resource) : { text: 'The session stopped with an error.' };
+    const detail = kind === 'input' ? await this.monitor.describeInput(session.resource, chat) : kind === 'done' ? await this.monitor.describeDone(session.resource, chat) : { text: named ? 'This chat stopped with an error.' : 'The session stopped with an error.' };
+    const fork = kind === 'input' ? this.monitor.forkOf(session.resource, detail.thread) : named;
     const icon = { input: '🔔', done: '✅', error: '⚠️' }[kind];
     const payload = {
       v: 1,
       kind,
       title: `${icon} ${session.title || 'Agent session'}`,
-      body: detail.text,
+      body: fork ? `⑂ ${fork.title || 'Fork'}: ${detail.text}` : detail.text,
       session: session.resource,
+      ...(fork ? { chat: fork.chat } : {}),
       hostId: this.identity.hostId,
-      tag: `${this.identity.hostId}:${session.resource}`,
+      tag: `${this.identity.hostId}:${session.resource}${fork ? `:${fork.chat}` : ''}`,
       ts: Date.now(),
     };
     await this._pushTo(devices, payload, kind === 'input' ? { urgency: 'high', ttl: 3600 } : { urgency: 'normal', ttl: 900 });

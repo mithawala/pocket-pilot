@@ -55,6 +55,35 @@ test('demo: answering the agent\'s question completes the turn with the chosen o
   }
 });
 
+test('demo: a session shows its fork, and forking the conversation makes a new chat that answers on its own', async () => {
+  const { store } = createDemo();
+  const uri = 'copilotcli:/demo-flaky';
+  try {
+    const main = store.chatFor(uri);
+    assert.deepEqual(store.threads(uri).map((t) => t.title), ['Fix flaky checkout e2e test', 'Make the checkout tests faster'], 'its fork is listed under it');
+    assert.equal(store.canFork(uri), true);
+    assert.equal(store.canFork('claude:/demo-node'), false, 'only where the agent can');
+    const stop = store.watchSession(uri);
+    const fork = await store.forkChat(uri, { text: 'Now add a test for the coupon code' });
+    store.selectChat(uri, fork);
+    assert.equal(store.chatFor(uri), fork);
+    assert.equal(store.chatState.get(fork).turns.length, store.chatState.get(main).turns.length, 'it knows the conversation so far');
+    const answered = await until(() => {
+      const cs = store.chatState.get(fork);
+      return !cs.activeTurn && cs.turns.length === 2 && cs;
+    });
+    assert.equal(answered.turns[1].message.text, 'Now add a test for the coupon code');
+    assert.equal(store.chatState.get(main).turns.length, 1, 'the main chat is as it was');
+    await until(() => store.threads(uri).some((t) => t.title === 'Now add a test for the coupon code'));
+    // Archived, it leaves the list under the session.
+    store.archiveChat(fork);
+    await until(() => store.threads(uri).length === 2);
+    stop();
+  } finally {
+    store.dispose();
+  }
+});
+
 test('ui helpers: code languages and the composer model label', async () => {
   const { canonicalLanguage, rawLanguage } = await import('../pwa/js/lib/highlight.js');
   const { modelChip, optionsChip } = await import('../pwa/js/ui/model-picker.js');

@@ -34,7 +34,7 @@ const MODELS = [
 ].map(withCopies);
 
 const AGENTS = [
-  { provider: 'copilotcli', displayName: 'Copilot', description: 'GitHub Copilot agent', models: MODELS },
+  { provider: 'copilotcli', displayName: 'Copilot', description: 'GitHub Copilot agent', models: MODELS, capabilities: { multipleChats: { fork: true } } },
   { provider: 'claude', displayName: 'Claude', description: 'Claude agent', models: [{ id: 'claude-opus-5.5', name: 'Claude Opus 5.5', provider: 'claude' }] },
 ];
 
@@ -234,15 +234,27 @@ function sessionsData() {
   const add = (id, title, provider, dir, status, minutesAgo, activity, chat) => {
     const resource = `${provider}:/demo-${id}`;
     const chatUri = `ahp-chat://default/demo-${id}`;
+    const main = { resource: chatUri, title: '', status, modifiedAt: ago(minutesAgo), origin: { kind: 'user' } };
     list.push({
       summary: {
         resource, provider, title, status, createdAt: ago(minutesAgo + 30), modifiedAt: ago(minutesAgo), workingDirectories: [folder(dir)], activity,
-        project: { uri: folder(dir), displayName: dir }, ...(CHANGES[id] ? { changes: CHANGES[id] } : {}),
+        project: { uri: folder(dir), displayName: dir }, ...(CHANGES[id] ? { changes: CHANGES[id] } : {}), chats: [main], defaultChat: chatUri,
       },
-      session: { provider, title, status, lifecycle: 'ready', chats: [{ resource: chatUri, title: '', status, modifiedAt: ago(minutesAgo) }], defaultChat: chatUri, workingDirectories: [folder(dir)], config: { ...CONFIG, values: { mode: 'interactive', autoApprove: 'default' } } },
+      session: { provider, title, status, lifecycle: 'ready', chats: [main], defaultChat: chatUri, workingDirectories: [folder(dir)], config: { ...CONFIG, values: { mode: 'interactive', autoApprove: 'default' } } },
       chat: { resource: chatUri, title: '', status, modifiedAt: ago(minutesAgo), turns: [], ...chat },
       chatUri,
+      forks: [],
     });
+  };
+  // A fork of the last session's conversation (VS Code's Fork Conversation), with what it did on its own.
+  const fork = (id, title, status, minutesAgo, turns) => {
+    const d = list[list.length - 1];
+    const chatUri = `ahp-chat://demo-fork-${id}/${d.chatUri.split('/').pop()}`;
+    const from = d.chat.turns[d.chat.turns.length - 1];
+    const summary = { resource: chatUri, title, status, modifiedAt: ago(minutesAgo), origin: { kind: 'fork', chat: d.chatUri, turnId: from.id } };
+    d.summary.chats = [...d.summary.chats, summary];
+    d.session.chats = [...d.session.chats, summary];
+    d.forks.push({ chatUri, chat: { resource: chatUri, title, status, modifiedAt: ago(minutesAgo), turns: [...d.chat.turns.map((t) => ({ ...t, id: `${t.id}-${id}` })), ...turns] } });
   };
 
   // 1. Waiting for an approval.
@@ -331,6 +343,15 @@ function sessionsData() {
       ],
     }],
   });
+  fork('speed', 'Make the checkout tests faster', S.Idle, 31, [{
+    id: 'demo-flaky-speed-t2', startedAt: ago(36), duration: 212000, state: 'complete', usage: undefined,
+    message: userMsg('While that settles: can you make the checkout tests faster? They take ages on CI.'),
+    responseParts: [
+      tool('fs1', 'edit', 'Edit File', 'edit', 'Edit [e2e/global-setup.ts](file:///c%3A/Users/you/code/acme-web/e2e/global-setup.ts)', 'Edited [e2e/global-setup.ts](file:///c%3A/Users/you/code/acme-web/e2e/global-setup.ts)', { path: 'e2e/global-setup.ts' }),
+      tool('fs2', 'powershell', 'Run Shell Command', 'terminal', 'Run `npx playwright test checkout`', 'Ran `npx playwright test checkout`', { command: 'npx playwright test checkout' }, '18 passed (38.2s)'),
+      { kind: 'markdown', id: 'fsm1', content: 'The checkout tests now sign in **once** and reuse that browser state, instead of signing in for every test. They run in **38 s instead of 1 min 24 s**, and they still all pass.' },
+    ],
+  }]);
 
   add('node', 'Upgrade the build to Node 24', 'claude', 'infra', S.Idle | S.IsRead, 180, undefined, {
     turns: [{ id: 'demo-node-t1', startedAt: ago(200), duration: 240000, state: 'complete', usage: undefined, message: userMsg('Upgrade our CI images and engines field to Node 24.'), responseParts: [{ kind: 'markdown', id: 'nm1', content: 'Done — CI images, `.nvmrc` and `engines` now target **Node 24**. All pipelines are green.' }] }],
@@ -425,11 +446,13 @@ class DemoStore extends HostStore {
     for (const d of sessionsData()) {
       this.sessions.set(d.summary.resource, d.summary);
       this.sessionState.set(d.summary.resource, d.session);
-      this.chatState.set(d.chatUri, d.chat);
       this.snapshotSeq.set(d.summary.resource, 0);
-      this.snapshotSeq.set(d.chatUri, 0);
-      this.kinds.set(d.chatUri, 'chat');
       this.kinds.set(d.summary.resource, 'session');
+      for (const c of [{ chatUri: d.chatUri, chat: d.chat }, ...d.forks]) {
+        this.chatState.set(c.chatUri, c.chat);
+        this.snapshotSeq.set(c.chatUri, 0);
+        this.kinds.set(c.chatUri, 'chat');
+      }
     }
     this._tick = setInterval(() => this._advanceBackground(), 2500);
   }
@@ -451,7 +474,43 @@ class DemoStore extends HostStore {
   }
 
   _sessionOfChat(chat) {
-    for (const [uri, st] of this.sessionState) if (st.defaultChat === chat) return uri;
+    for (const [uri, st] of this.sessionState) if (st.defaultChat === chat || st.chats?.some((c) => c.resource === chat)) return uri;
+    return null;
+  }
+
+  /** A chat's status in its session's list of chats (VS Code sends it with the session), as the tabs show it. */
+  _chatStatus(sessionUri, chat, status) {
+    this._apply({ channel: sessionUri, action: { type: 'session/chatUpdated', chat, changes: { status } }, serverSeq: ++this.seq });
+    const chats = this.sessionState.get(sessionUri)?.chats;
+    if (chats) this._setSummary(sessionUri, { chats });
+  }
+
+  /** Like VS Code's fork: the conversation up to the turn, in a new chat of the session that the session lists. */
+  async _createChat({ channel, chat, source, initialMessage }) {
+    await new Promise((r) => setTimeout(r, 900));
+    const src = this.chatState.get(source?.chat);
+    const at = src ? src.turns.findIndex((t) => t.id === source.turnId) : -1;
+    if (source?.kind !== 'fork' || at < 0) throw new Error('Cannot fork: no turns to fork from');
+    const now = new Date().toISOString();
+    const title = `Forked: ${this.sessions.get(channel)?.title || 'Session'}`;
+    const origin = { kind: 'fork', chat: source.chat, turnId: source.turnId };
+    this.chatState.set(chat, { resource: chat, title, status: S.Idle | S.IsRead, modifiedAt: now, origin, turns: src.turns.slice(0, at + 1).map((t) => ({ ...t, id: uuid() })) });
+    this.snapshotSeq.set(chat, 0);
+    this.kinds.set(chat, 'chat');
+    this._apply({ channel, action: { type: 'session/chatAdded', summary: { resource: chat, title, status: S.Idle | S.IsRead, modifiedAt: now, origin } }, serverSeq: ++this.seq });
+    this._setSummary(channel, { chats: this.sessionState.get(channel).chats });
+    if (initialMessage) setTimeout(() => this._dispatch(chat, { type: 'chat/turnStarted', turnId: uuid(), startedAt: new Date().toISOString(), message: initialMessage }), 300);
+    // VS Code's small model names the fork a moment later, from what it's about.
+    const named = String(initialMessage?.text || '').replace(/\s+/g, ' ').trim();
+    if (named) {
+      setTimeout(() => {
+        const t = named.length > 42 ? `${named.slice(0, 41).trim()}…` : named;
+        const better = t[0].toUpperCase() + t.slice(1);
+        this._chat(chat, (cs) => ({ ...cs, title: better }));
+        this._apply({ channel, action: { type: 'session/chatUpdated', chat, changes: { title: better } }, serverSeq: ++this.seq });
+        this._setSummary(channel, { chats: this.sessionState.get(channel).chats });
+      }, 2500);
+    }
     return null;
   }
 
@@ -489,7 +548,10 @@ class DemoStore extends HostStore {
       const t = cs.activeTurn;
       return { ...cs, activeTurn: undefined, status: S.Idle, turns: [...cs.turns, { ...t, state: 'complete', duration: Date.now() - Date.parse(t.startedAt) }] };
     });
-    this._setSummary(sessionUri, { status: S.Idle | S.IsRead, activity: undefined });
+    this._chatStatus(sessionUri, chat, S.Idle | S.IsRead);
+    // The session works on while another of its chats does (a fork, or the main chat).
+    const busy = this.sessionState.get(sessionUri)?.chats?.some((c) => c.resource !== chat && (c.status & S.InProgress) === S.InProgress);
+    this._setSummary(sessionUri, busy ? {} : { status: S.Idle | S.IsRead, activity: undefined });
     this._drainQueue(chat);
   }
 
@@ -510,6 +572,7 @@ class DemoStore extends HostStore {
     const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     if (action.type === 'chat/turnStarted') {
       this._setSummary(sessionUri, { status: S.InProgress | S.IsRead, activity: 'Thinking…' });
+      this._chatStatus(sessionUri, chat, S.InProgress | S.IsRead);
       await wait(700);
       this._parts(chat, (p) => [...p, { kind: 'reasoning', id: uuid(), content: 'The user is trying the Pocket Pilot demo.' }]);
       await wait(500);
@@ -544,6 +607,7 @@ class DemoStore extends HostStore {
       await this._stream(chat, `${action.response === 'accept' ? `Going with **${name}**.` : 'No preference, so I went with **date-fns**.'} The booking form now uses a \`<DatePicker>\` with localized labels:\n\n\`\`\`tsx\nimport { format } from '${pkg === 'date-fns' ? 'date-fns' : pkg}';\n\nexport function BookingDate({ value, onChange }: Props) {\n  return (\n    <DatePicker\n      value={value}\n      onChange={onChange}\n      label={(d) => format(d, 'PPP')}\n    />\n  );\n}\n\`\`\``);
       this._finish(chat, sessionUri);
     } else if (action.type === 'chat/turnCancelled') {
+      this._chatStatus(sessionUri, chat, S.Idle | S.IsRead);
       this._setSummary(sessionUri, { status: S.Idle | S.IsRead, activity: undefined });
       this._drainQueue(chat);
     } else if (action.type === 'chat/pendingMessageSet' && action.kind === 'steering') {
@@ -553,6 +617,10 @@ class DemoStore extends HostStore {
       if (this.chatState.get(chat)?.activeTurn) await this._stream(chat, `Got it — adjusting course: *${action.message.text.replace(/[*_`]/g, '')}*`);
     } else if (action.type === 'chat/pendingMessageSet' && action.kind === 'queued' && !this.chatState.get(chat)?.activeTurn) {
       this._drainQueue(chat);
+    } else if (action.type === 'chat/isReadChanged' || action.type === 'chat/isArchivedChanged') {
+      // The session lists its chats with their read and archived state, as VS Code does.
+      const status = this.chatState.get(chat)?.status;
+      if (typeof status === 'number') this._chatStatus(sessionUri, chat, status);
     }
   }
 
@@ -587,8 +655,9 @@ class DemoStore extends HostStore {
     const chatUri = `ahp-chat://default/demo-${id}`;
     const title = (text || 'New session').slice(0, 48);
     const values = { mode: config?.mode || 'interactive', autoApprove: config?.autoApprove || 'default' };
-    this.sessions.set(resource, { resource, provider, title, status: S.Idle | S.IsRead, createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString(), workingDirectories: [dir] });
-    this.sessionState.set(resource, { provider, title, status: S.Idle, lifecycle: 'ready', chats: [{ resource: chatUri, title: '', status: S.Idle, modifiedAt: new Date().toISOString() }], defaultChat: chatUri, workingDirectories: [dir], config: { ...CONFIG, values } });
+    const main = { resource: chatUri, title: '', status: S.Idle, modifiedAt: new Date().toISOString(), origin: { kind: 'user' } };
+    this.sessions.set(resource, { resource, provider, title, status: S.Idle | S.IsRead, createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString(), workingDirectories: [dir], chats: [main], defaultChat: chatUri });
+    this.sessionState.set(resource, { provider, title, status: S.Idle, lifecycle: 'ready', chats: [main], defaultChat: chatUri, workingDirectories: [dir], config: { ...CONFIG, values } });
     this.chatState.set(chatUri, { resource: chatUri, title: '', status: S.Idle, modifiedAt: new Date().toISOString(), turns: [] });
     this.snapshotSeq.set(resource, 0);
     this.snapshotSeq.set(chatUri, 0);

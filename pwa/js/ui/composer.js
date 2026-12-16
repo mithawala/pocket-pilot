@@ -250,8 +250,10 @@ function useDictation(getText, setText) {
   return { supported: !!SpeechRecognition, listening, toggle: () => (listening ? stop() : start()), stop, cancel };
 }
 
-export function Composer({ store, conn, sessionUri, session, chat, chatState, autoFocus = false }) {
-  const draftKey = `draft:${sessionUri}`;
+// VS Code's /fork, typed in the chat: forks the conversation, with what follows as the new chat's first message.
+const FORK_COMMAND = /^\/fork(?:\s+([\s\S]*))?$/i;
+
+export function Composer({ store, conn, sessionUri, session, chat, chatState, autoFocus = false, draftKey = `draft:${sessionUri}`, onFork = null, forking = false }) {
   const [text, setText] = useState(() => sessionStorage.getItem(draftKey) || '');
   const [attachments, setAttachments] = useState([]);
   const readImage = (u) => store.readImage(u);
@@ -377,22 +379,40 @@ export function Composer({ store, conn, sessionUri, session, chat, chatState, au
       toast(sendingRef.current.length === 1 ? 'Wait until your file is there: it is still on its way' : 'Wait until your files are there: they are still on their way');
       return;
     }
-    const t = text.trim() || filesOnlyText(attachments.map((a) => !!a.picture));
     const atts = attachments.flatMap((a) => a.items);
+    const forkCmd = onFork ? FORK_COMMAND.exec(text.trim()) : null;
+    if (forkCmd) {
+      if (forking) return;
+      const prompt = (forkCmd[1] || '').trim() || (atts.length ? filesOnlyText(attachments.map((a) => !!a.picture)) : '');
+      dictation.cancel();
+      setMenu(false);
+      // The text stays until the fork is there: if it fails, it can be sent again.
+      Promise.resolve(onFork({ text: prompt, attachments: atts })).then((ok) => {
+        if (!ok) return;
+        haptic(10);
+        // This chat closes as the fork opens: its draft mustn't come back with the command in it.
+        sessionStorage.removeItem(draftKey);
+        setText('');
+        setAttachments([]);
+        setExpanded(false);
+      });
+      return;
+    }
+    const t = text.trim() || filesOnlyText(attachments.map((a) => !!a.picture));
     const mode = how || (active ? 'steer' : 'send');
     dictation.cancel();
     try {
       if (!active || mode === 'send') {
-        const r = store.sendMessage(sessionUri, { text: t, attachments: atts, model: currentModel || undefined });
+        const r = store.sendMessage(sessionUri, { text: t, attachments: atts, model: currentModel || undefined, chat });
         if (r === 'queued') toast('Added to the queue');
       } else if (mode === 'steer') {
-        store.steer(sessionUri, { text: t, attachments: atts });
+        store.steer(sessionUri, { text: t, attachments: atts, chat });
         toast('Sent to the running agent');
       } else if (mode === 'queue') {
-        store.sendMessage(sessionUri, { text: t, attachments: atts, model: currentModel || undefined });
+        store.sendMessage(sessionUri, { text: t, attachments: atts, model: currentModel || undefined, chat });
         toast('Added to the queue — sends when the agent is done');
       } else if (mode === 'stop') {
-        store.stopAndSend(sessionUri, { text: t, attachments: atts, model: currentModel || undefined }).catch((err) => toast(err.message, 'err'));
+        store.stopAndSend(sessionUri, { text: t, attachments: atts, model: currentModel || undefined, chat }).catch((err) => toast(err.message, 'err'));
         toast('Stopping the agent, then sending');
       }
       haptic(10);
@@ -442,7 +462,8 @@ export function Composer({ store, conn, sessionUri, session, chat, chatState, au
 
   // Each waiting message once, with its own kind (VS Code 1.144 keeps steering in the queue list too).
   const pending = store.pendingMessages(chat);
-  const hasText = !!text.trim() || attachments.length > 0;
+  // While a fork is being made from here, nothing more is sent.
+  const hasText = (!!text.trim() || attachments.length > 0) && !forking;
   const mode = values.mode || props.mode?.default;
   const approval = values.autoApprove || props.autoApprove?.default;
   const chip = modelChip(models, currentModel);
@@ -454,7 +475,7 @@ export function Composer({ store, conn, sessionUri, session, chat, chatState, au
     </div>`}
     <div class=${`composer ${dictation.listening ? 'listening' : ''} ${tall ? 'tall' : ''}`}>
       <${GrowButton} expanded=${expanded} onToggle=${toggleExpanded} />
-      <${AttachmentChips} list=${attachments} read=${readImage} onRemove=${(i) => setAttachments(attachments.filter((_, j) => j !== i))} sending=${sending} onStop=${stopSending} />
+      <${AttachmentChips} list=${attachments} read=${readImage} onRemove=${(i) => setAttachments(attachments.filter((_, j) => j !== i))} sending=${sending} onStop=${stopSending} busy=${forking ? 1 : 0} busyLabel="Forking the conversation…" />
       <textarea ref=${ta} rows="1" placeholder=${placeholder} value=${text} onInput=${(e) => setText(e.target.value)} onKeyDown=${onKey} onPaste=${onPaste}></textarea>
       <input ref=${fileInput} type="file" multiple class="hidden" onChange=${(e) => { addFiles([...e.target.files]); e.target.value = ''; }} />
       <div class="cbar">

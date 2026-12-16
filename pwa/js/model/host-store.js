@@ -6,7 +6,8 @@ import { rootReducer, sessionReducer, chatReducer, compareProtocolVersions } fro
 import { PROTOCOL_VERSIONS } from '../core/protocol.js';
 import { TOO_LARGE } from '../net/host-connection.js';
 import { S, has, uuid, effectiveStatus } from '../lib/format.js';
-import { waitingOn, signInKey, serverName } from '../lib/asks.js';
+import { waitingOn, otherThreadsWaiting, signInKey, serverName } from '../lib/asks.js';
+import { threadsOf, newChatUri } from '../lib/chats.js';
 
 const ROOT = 'ahp-root://';
 const DEFAULT_UNSUB_DELAY = 45000;
@@ -92,7 +93,10 @@ export class HostStore extends EventTarget {
     this.pending = new Map();
     this.watchers = new Map();
     this.subscribed = new Set();
-    this._chatFor = new Map();
+    // The chat the app shows for a session, when it isn't the main one (a fork), and the chats opened for
+    // each watched session (kept until the session isn't watched anymore: opening a long one again costs).
+    this._selected = new Map();
+    this._opened = new Map();
     this.kinds = new Map();
     this.unsubTimers = new Map();
     this.localTurns = new Map();
@@ -151,6 +155,8 @@ export class HostStore extends EventTarget {
     this.conn.removeEventListener('control', this.onControl);
     this.conn.removeEventListener('state', this.onState);
     this.conn.removeEventListener('progress', this.onProgress);
+    for (const t of this.unsubTimers.values()) clearTimeout(t);
+    this.unsubTimers.clear();
     this.client?.shutdown().catch(() => {});
   }
 
@@ -380,7 +386,7 @@ export class HostStore extends EventTarget {
       return;
     }
     if (kind === 'chat' && env.action.type === 'chat/turnStarted') this.localTurns.delete(env.action.turnId);
-    if (kind === 'session' && /^session\/(chatAdded|defaultChatChanged|ready)$/.test(env.action.type)) this._ensureChat(uri);
+    if (kind === 'session' && /^session\/(chatAdded|chatRemoved|defaultChatChanged|ready)$/.test(env.action.type)) this._ensureChat(uri);
     this._emit(kind, uri);
   }
 
@@ -391,8 +397,8 @@ export class HostStore extends EventTarget {
   }
 
   // ------------------------------------------------------------------ subscriptions
-  // Sessions are ref-counted by the screens watching them. A watched session owns exactly one
-  // chat subscription (its default chat); `subscribed` holds every URI subscribed on the wire.
+  // Sessions are ref-counted by the screens watching them. A watched session owns the chats opened for
+  // it (its main chat, a fork the user opened); `subscribed` holds every URI subscribed on the wire.
 
   _subscribe(uri, kind) {
     this.kinds.set(uri, kind);
@@ -440,10 +446,10 @@ export class HostStore extends EventTarget {
     for (const s of sessions) {
       this.stalled.set(s, Date.now());
       this.subscribed.delete(s);
-      const chat = this._chatFor.get(s);
+      const chats = this._opened.get(s) || new Set();
       // Not live anymore: its chat shows why (with Try again) rather than a copy that no longer changes.
       this._drop(s);
-      if (chat) {
+      for (const chat of chats) {
         this.subscribed.delete(chat);
         this._drop(chat);
         this._emit('chat', chat);
@@ -454,7 +460,7 @@ export class HostStore extends EventTarget {
   }
 
   _sessionOfChat(chat) {
-    for (const [s, c] of this._chatFor) if (c === chat) return s;
+    for (const [s, chats] of this._opened) if (chats.has(chat)) return s;
     for (const [s, st] of this.sessionState) if (st?.defaultChat === chat || st?.chats?.some((c) => c.resource === chat)) return s;
     return null;
   }
@@ -515,7 +521,7 @@ export class HostStore extends EventTarget {
     this._drop(uri);
   }
 
-  /** Keeps the session and its default chat subscribed until the returned function is called. */
+  /** Keeps the session and the chats opened for it subscribed until the returned function is called. */
   watchSession(sessionUri) {
     const t = this.unsubTimers.get(sessionUri);
     if (t) {
@@ -540,22 +546,32 @@ export class HostStore extends EventTarget {
         this.unsubTimers.delete(sessionUri);
         if ((this.watchers.get(sessionUri) || 0) > 0) return;
         this.watchers.delete(sessionUri);
-        const chat = this._chatFor.get(sessionUri);
-        this._chatFor.delete(sessionUri);
+        const chats = this._opened.get(sessionUri) || new Set();
+        this._opened.delete(sessionUri);
+        this._selected.delete(sessionUri);
         this._release(sessionUri);
-        if (chat) this._release(chat);
+        for (const chat of chats) this._release(chat);
       }, this.unsubDelay));
     };
   }
 
   _ensureChat(sessionUri) {
     if (!this.watchers.has(sessionUri) || this.isStalled(sessionUri)) return;
-    const st = this.sessionState.get(sessionUri);
-    const chat = st?.defaultChat || st?.chats?.[0]?.resource;
+    const chat = this.chatFor(sessionUri);
     if (!chat) return;
-    const prev = this._chatFor.get(sessionUri);
-    if (prev && prev !== chat) this._release(prev);
-    this._chatFor.set(sessionUri, chat);
+    let open = this._opened.get(sessionUri);
+    if (!open) this._opened.set(sessionUri, (open = new Set()));
+    // A chat that left the session (a fork deleted on the computer, a main chat that changed) isn't kept.
+    const st = this.sessionState.get(sessionUri);
+    if (st?.chats) {
+      for (const c of open) {
+        if (c !== chat && c !== st.defaultChat && !st.chats.some((x) => x.resource === c)) {
+          open.delete(c);
+          this._release(c);
+        }
+      }
+    }
+    open.add(chat);
     if (this.failedChats.has(chat)) return;
     this._subscribe(chat, 'chat');
   }
@@ -577,9 +593,121 @@ export class HostStore extends EventTarget {
     this._emit('chat', chat);
   }
 
+  /**
+   * The chat the app shows for a session: the one picked with selectChat (a fork) while the session has
+   * it (or isn't loaded yet), else its main chat.
+   */
   chatFor(sessionUri) {
     const st = this.sessionState.get(sessionUri);
-    return this._chatFor.get(sessionUri) || st?.defaultChat || st?.chats?.[0]?.resource || null;
+    const picked = this._selected.get(sessionUri);
+    if (picked && (!st || picked === st.defaultChat || st.chats?.some((c) => c.resource === picked))) return picked;
+    return st?.defaultChat || st?.chats?.[0]?.resource || null;
+  }
+
+  /**
+   * Shows a chat of a session (a fork; null or its main chat for the main one) and opens it if the session
+   * is watched. Changes nothing when it's the one already shown, so a screen can call it as it draws.
+   */
+  selectChat(sessionUri, chat) {
+    const main = this.sessionState.get(sessionUri)?.defaultChat || this.sessions.get(sessionUri)?.defaultChat;
+    const want = chat && chat !== main ? chat : null;
+    if ((this._selected.get(sessionUri) || null) === want) return;
+    if (want) this._selected.set(sessionUri, want);
+    else this._selected.delete(sessionUri);
+    this._ensureChat(sessionUri);
+  }
+
+  /**
+   * A session's conversations (its main chat first, then forks…), from its state when it's open, else from
+   * the session list. Each has its `title` (the main chat's is the session's), `status`, `origin` and `main`.
+   */
+  threads(sessionUri) {
+    const summary = this.sessions.get(sessionUri);
+    const st = this.sessionState.get(sessionUri);
+    const list = threadsOf(st?.chats ? st : summary);
+    return list.map((c) => (c.main ? { ...c, title: summary?.title || st?.title || c.title || '' } : c));
+  }
+
+  /** Whether forking a session's conversation is possible: its agent says so (VS Code 1.151 and later). */
+  canFork(sessionUri) {
+    const provider = this.sessions.get(sessionUri)?.provider || this.sessionState.get(sessionUri)?.provider;
+    return !!this.agents().find((a) => a.provider === provider)?.capabilities?.multipleChats?.fork;
+  }
+
+  /**
+   * Where a fork of a chat starts: its last finished turn, as in VS Code (an answer still being written
+   * isn't copied). Null before the first answer.
+   */
+  forkPoint(chat) {
+    const turns = this.chatState.get(chat)?.turns || [];
+    return turns.length ? turns[turns.length - 1].id : null;
+  }
+
+  /** Sends `createChat` (the demo makes the chat itself). */
+  _createChat(params) {
+    return this.client.request('createChat', params);
+  }
+
+  /**
+   * Forks a chat of a session (`from`, the one shown by default) into a new chat of the same session, with
+   * its conversation up to its last finished turn (or `turnId`), like VS Code's Fork Conversation. With a
+   * text (or files), the fork starts on it at once, with the chat's model. Resolves to the new chat once
+   * the session has it.
+   */
+  async forkChat(sessionUri, { from = this.chatFor(sessionUri), turnId = this.forkPoint(from), text = '', attachments, model, timeoutMs = 90000 } = {}) {
+    if (!this.client) throw new Error('Not connected to your computer');
+    const st = this.sessionState.get(sessionUri);
+    if (!st || !from || !this.chatState.get(from)) throw new Error('This session is still loading');
+    if (!turnId) throw new Error('There is nothing to fork yet: wait for the first answer');
+    const chat = newChatUri(st.defaultChat || from);
+    const params = { channel: sessionUri, chat, source: { kind: 'fork', chat: from, turnId } };
+    if (text || attachments?.length) {
+      const message = { text: text || '', origin: { kind: 'user' } };
+      if (attachments?.length) message.attachments = attachments;
+      if (model) message.model = model;
+      params.initialMessage = message;
+    }
+    const there = () => !!this.sessionState.get(sessionUri)?.chats?.some((c) => c.resource === chat);
+    let timer = null;
+    let onChange = null;
+    const appeared = new Promise((resolve) => {
+      onChange = () => {
+        if (there()) resolve(true);
+      };
+      this.addEventListener('change', onChange);
+      timer = setTimeout(() => resolve(false), timeoutMs);
+    });
+    try {
+      try {
+        await this._createChat(params);
+      } catch (err) {
+        // A long conversation can take VS Code longer to copy than a request waits, and a request sent just
+        // before the connection dropped may have arrived: the fork may still come.
+        if (!(err instanceof RpcTimeoutError) && !dropped(err)) throw new Error(`The fork could not be created: ${errorText(err).replace(/\.$/, '')}.`);
+      }
+      if (!there() && !(await appeared)) throw new Error('The forked chat did not appear, so it was most likely never created.');
+      return chat;
+    } finally {
+      clearTimeout(timer);
+      this.removeEventListener('change', onChange);
+    }
+  }
+
+  /** Marks a chat read on every client (VS Code shows unread chats under their session). */
+  markChatRead(chat) {
+    const status = this.chatState.get(chat)?.status;
+    if (typeof status === 'number' && !has(status, S.IsRead)) this._dispatch(chat, { type: 'chat/isReadChanged', isRead: true });
+  }
+
+  /** Archives a chat of a session (a fork): VS Code then no longer lists it under the session. */
+  archiveChat(chat, archived = true) {
+    this._dispatch(chat, { type: 'chat/isArchivedChanged', isArchived: archived });
+  }
+
+  /** The session's other conversations that wait for you (a fork asking while the main chat is shown). */
+  othersWaiting(sessionUri, chat = this.chatFor(sessionUri)) {
+    const st = this.sessionState.get(sessionUri);
+    return st ? otherThreadsWaiting(st, chat) : [];
   }
 
   // ------------------------------------------------------------------ queries
@@ -596,7 +724,7 @@ export class HostStore extends EventTarget {
    * A session's status, corrected with its state when this app has it: a working session must not
    * show "Error" because an older sub-agent failed (see effectiveStatus; current extensions already
    * send corrected statuses, this covers older ones), and it only "needs you" while a request is
-   * really open in the chat this app follows (see waitingOn).
+   * really open in the chat this app follows (see waitingOn) or another of its conversations asks.
    */
   statusFor(summary) {
     const raw = summary?.status;
@@ -606,7 +734,10 @@ export class HostStore extends EventTarget {
     if (has(status, S.Input) && st) {
       const chat = this.chatFor(summary.resource);
       const cs = chat ? this.chatState.get(chat) : null;
-      if (cs && waitingOn(st, chat, cs) === 0) status = (status & ~31) | (cs.activeTurn ? S.InProgress : S.Idle);
+      if (cs && waitingOn(st, chat, cs) === 0 && !otherThreadsWaiting(st, chat).length) {
+        const busy = !!cs.activeTurn || threadsOf(st).some((c) => c.resource !== chat && typeof c.status === 'number' && has(c.status, S.InProgress));
+        status = (status & ~31) | (busy ? S.InProgress : S.Idle);
+      }
     }
     return status;
   }
@@ -658,8 +789,7 @@ export class HostStore extends EventTarget {
     this._emit('chat', chat);
   }
 
-  sendMessage(sessionUri, { text, attachments, model }) {
-    const chat = this.chatFor(sessionUri);
+  sendMessage(sessionUri, { text, attachments, model, chat = this.chatFor(sessionUri) }) {
     if (!chat) throw new Error('This session is still loading');
     const cs = this.chatState.get(chat);
     const message = { text, origin: { kind: 'user' } };
@@ -677,8 +807,7 @@ export class HostStore extends EventTarget {
   }
 
   /** Adds guidance to the running turn (VS Code's "Steer with Message"). */
-  steer(sessionUri, { text, attachments }) {
-    const chat = this.chatFor(sessionUri);
+  steer(sessionUri, { text, attachments, chat = this.chatFor(sessionUri) }) {
     if (!chat) throw new Error('This session is still loading');
     const message = { text, origin: { kind: 'user' } };
     if (attachments?.length) message.attachments = attachments;
@@ -689,11 +818,10 @@ export class HostStore extends EventTarget {
    * Stops the running turn, then sends the message as a new turn — what VS Code's "Stop and Send" does.
    * (Not through the queue: VS Code's agent host only drains it after a turn that finished normally.)
    */
-  stopAndSend(sessionUri, { text, attachments, model }, { timeoutMs = 15000 } = {}) {
-    const chat = this.chatFor(sessionUri);
+  stopAndSend(sessionUri, { text, attachments, model, chat = this.chatFor(sessionUri) }, { timeoutMs = 15000 } = {}) {
     if (!chat) throw new Error('This session is still loading');
     const turn = this.chatState.get(chat)?.activeTurn;
-    const send = () => this.sendMessage(sessionUri, { text, attachments, model });
+    const send = () => this.sendMessage(sessionUri, { text, attachments, model, chat });
     if (!turn) return Promise.resolve(send());
     return new Promise((resolve, reject) => {
       let timer = null;
@@ -757,8 +885,8 @@ export class HostStore extends EventTarget {
     const cur = this._pending(chat, 'queued', id);
     if (!cur) throw new Error('That message was already sent to the agent');
     this.removePending(chat, 'queued', id);
-    if (this.chatState.get(chat)?.activeTurn) this.steer(sessionUri, { text: cur.message.text, attachments: cur.message.attachments });
-    else this.sendMessage(sessionUri, { text: cur.message.text, attachments: cur.message.attachments, model: cur.message.model });
+    if (this.chatState.get(chat)?.activeTurn) this.steer(sessionUri, { text: cur.message.text, attachments: cur.message.attachments, chat });
+    else this.sendMessage(sessionUri, { text: cur.message.text, attachments: cur.message.attachments, model: cur.message.model, chat });
   }
 
   /**
@@ -769,7 +897,7 @@ export class HostStore extends EventTarget {
     const cur = this._pending(chat, 'steering', id);
     if (!cur) throw new Error('That message was already sent to the agent');
     this.removePending(chat, 'steering', id);
-    return this.stopAndSend(sessionUri, { text: cur.message.text, attachments: cur.message.attachments, model: cur.message.model || this.modelFor(chat) || undefined });
+    return this.stopAndSend(sessionUri, { text: cur.message.text, attachments: cur.message.attachments, model: cur.message.model || this.modelFor(chat) || undefined, chat });
   }
 
   /** When this phone first saw a message waiting (a steering message waiting long seems stuck). */

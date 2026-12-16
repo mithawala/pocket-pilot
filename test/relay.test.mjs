@@ -1261,6 +1261,42 @@ test('links: a device cannot plant a link the computer would trust (it ends tool
 });
 
 /** A GET as a browser would send it, without following redirects. */
+test('forks: a device starts a chat in a session only as the app does (no folders, workspace or agent of its own) and with its own attachments', async () => {
+  const { env, conn, transport } = await linkedRelay({});
+  const client = new AhpClient(transport, { requestTimeoutMs: 10000 });
+  client.connect();
+  try {
+    await client.initialize({ clientId: 'phone-fork', protocolVersions: ['0.9.0'], initialSubscriptions: [] });
+    const fork = { channel: 'copilotcli:/s1', chat: 'ahp-chat:/f1', source: { kind: 'fork', chat: 'ahp-chat:/main', turnId: 't1' } };
+    const own = /can't have folders, a workspace or an agent of its own/;
+    await assert.rejects(client.request('createChat', { ...fork, workingDirectories: ['file:///c%3A/Users/me/.ssh'] }), own);
+    await assert.rejects(client.request('createChat', { ...fork, _meta: { workspace: { folder: 'file:///c%3A/Users/me/AppData' } } }), own);
+    await assert.rejects(client.request('createChat', { ...fork, provider: 'claude' }), own);
+    // Nor a new session with metadata (it can bring another conversation in).
+    await assert.rejects(client.request('createSession', { channel: 'copilotcli:/x3', provider: 'copilotcli', workingDirectories: ['file:///allowed/x'], _meta: { importConversation: { id: 'x' } } }), /can't carry metadata/);
+    await client.request('createChat', {
+      ...fork,
+      initialMessage: {
+        text: 'go', origin: { kind: 'user' }, attachments: [
+          { type: 'simple', label: 'note', modelRepresentation: 'a note' },
+          { type: 'embeddedResource', label: 'pic', data: 'AAAA', contentType: 'image/png' },
+          { type: 'resource', uri: 'file:///c%3A/Users/me/.ssh/id_ed25519', label: 'key' },
+          { type: 'chat', resource: 'ahp-chat:/other', endTurn: 't9', label: 'other chat' },
+        ],
+      },
+    });
+    const sent = env.fake.state.received.filter((m) => m.method === 'createChat');
+    assert.equal(sent.length, 1, 'only the fork the app would make reaches the agent host');
+    assert.deepEqual(sent[0].params.source, fork.source);
+    assert.deepEqual(sent[0].params.initialMessage.attachments.map((a) => a.type), ['simple', 'embeddedResource']);
+    assert.ok(!env.fake.state.received.some((m) => m.method === 'createSession'));
+  } finally {
+    await client.shutdown().catch(() => {});
+    conn.stop();
+    await env.cleanup();
+  }
+});
+
 function browserGet(url, cookie) {
   return new Promise((resolve, reject) => {
     http.get(url, { agent: false, headers: cookie ? { cookie } : {} }, (res) => {
