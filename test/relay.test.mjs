@@ -798,6 +798,101 @@ test('files: a PC without read access says so in its welcome and refuses file re
   }
 });
 
+/** A request as it comes through the tunnel (Cloudflare says where the visitor is). */
+function throughTunnel(url, { read = true } = {}) {
+  return new Promise((resolve, reject) => {
+    http.get(url, { agent: false, headers: { 'cf-connecting-ip': '203.0.113.7' } }, (res) => {
+      const parts = [];
+      res.on('error', () => {});
+      if (!read) return resolve(res);
+      res.on('data', (d) => parts.push(d));
+      return res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(parts) }));
+    }).on('error', reject);
+  });
+}
+
+test('save link: a paired phone gets one for a file it may read, and it opens through the tunnel, for as long as the phone may read that file', async () => {
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pp-save-link-')));
+  const [work, other] = ['work', 'other'].map((d) => path.join(base, d));
+  for (const d of [path.join(work, 'renders'), path.join(other, 'renders')]) fs.mkdirSync(d, { recursive: true });
+  const film = crypto.randomBytes(300000);
+  fs.writeFileSync(path.join(work, 'renders', 'film.mp4'), film);
+  fs.writeFileSync(path.join(other, 'renders', 'film.mp4'), 'another film');
+  const at = (...p) => pathToFileURL(path.join(...p)).href;
+  let browse = false;
+  const { env, conn } = await linkedRelay({ relayOptions: { isReadAllowed: onlyIn(work), browseComputer: () => browse, homeDir: path.join(base, 'home'), tmpDir: path.join(base, 'tmp'), tunnelRedirect: () => 'https://app.example/' } });
+  try {
+    assert.equal(conn.canSaveByLink, true, 'the computer says it can');
+    const { url, expiresIn } = await conn.saveLink(at(work, 'renders', 'film.mp4'), { ios: true });
+    assert.ok(url.startsWith(`${env.url}/save/`) && expiresIn > 60);
+    assert.equal((await throughTunnel(`${env.url}/`)).status, 302, 'other visitors go to the app');
+    const page = await throughTunnel(url);
+    assert.deepEqual([page.status, /Save Video/.test(page.body)], [200, true]);
+    const got = await throughTunnel(`${url}file`);
+    assert.ok(got.status === 200 && got.body.equals(film));
+
+    await assert.rejects(conn.saveLink(at(other, 'renders', 'film.mp4')), (e) => e.code === 'denied', 'nothing the phone could not download itself');
+    await assert.rejects(conn.saveLink(at(work, 'renders')), (e) => e.code === 'not-a-file');
+    await assert.rejects(conn.saveLink(at(work, 'renders', 'gone.mp4')), (e) => e.code === 'not-found');
+
+    // The rest of the computer, while the setting allows it.
+    browse = true;
+    const elsewhere = await conn.saveLink(at(other, 'renders', 'film.mp4'));
+    assert.equal((await throughTunnel(`${elsewhere.url}file`)).body.toString(), 'another film');
+    browse = false;
+    assert.equal((await throughTunnel(`${elsewhere.url}file`)).status, 403, 'turned off meanwhile');
+
+    // Reached by another name for its folder, which is gone by now: the file still isn't the phone's to read.
+    browse = true;
+    const j = path.join(work, 'short');
+    fs.symlinkSync(path.join(other, 'renders'), j, 'junction');
+    const byName = await conn.saveLink(at(j, 'film.mp4'));
+    browse = false;
+    fs.unlinkSync(j);
+    assert.equal((await throughTunnel(`${byName.url}file`)).status, 403);
+
+    // The folder became another name for a folder the phone may not open.
+    fs.renameSync(path.join(work, 'renders'), path.join(work, 'before'));
+    fs.symlinkSync(path.join(other, 'renders'), path.join(work, 'renders'), 'junction');
+    assert.equal((await throughTunnel(`${url}file`)).status, 403);
+
+    const again = await conn.saveLink(at(work, 'before', 'film.mp4'));
+    assert.equal((await throughTunnel(again.url)).status, 200);
+    fs.renameSync(path.join(work, 'before', 'film.mp4'), path.join(work, 'before', 'cut.mp4'));
+    const moved = await throughTunnel(again.url);
+    assert.deepEqual([moved.status, /no longer on your computer/.test(moved.body)], [404, true], 'renamed: it says so');
+    fs.renameSync(path.join(work, 'before', 'cut.mp4'), path.join(work, 'before', 'film.mp4'));
+    env.relay.revokeDevice(conn.welcome.deviceId);
+    assert.equal((await throughTunnel(again.url)).status, 404, 'a removed phone has no links left');
+  } finally {
+    conn.stop();
+    await env.cleanup();
+    if (fs.lstatSync(path.join(work, 'renders')).isSymbolicLink()) fs.unlinkSync(path.join(work, 'renders'));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('save link: a download under way does not keep the relay from stopping', async () => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pp-save-stop-')));
+  fs.writeFileSync(path.join(dir, 'film.mp4'), Buffer.alloc(40e6));
+  const { env, conn } = await linkedRelay({ relayOptions: { isReadAllowed: onlyIn(dir) } });
+  let res;
+  let stopping;
+  try {
+    const { url } = await conn.saveLink(pathToFileURL(path.join(dir, 'film.mp4')).href);
+    res = await throughTunnel(`${url}file`, { read: false });
+    assert.equal(res.statusCode, 200);
+    conn.stop();
+    stopping = env.cleanup();
+    assert.equal(await Promise.race([stopping.then(() => 'stopped'), new Promise((r) => setTimeout(r, 4000).unref())]), 'stopped');
+  } finally {
+    res?.destroy();
+    conn.stop();
+    await (stopping || env.cleanup());
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('files: a session folder reached through a link works, and its links lead nowhere else', async () => {
   const { isInFolder } = require('../extension/core/attachments.js');
   const real = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-files-real-'));

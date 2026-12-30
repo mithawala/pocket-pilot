@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.14.0
+
+- **Save to iPhone works for large files.** With a 326 MB video, tapping it did nothing. iOS reads a shared file into the app's memory first, about three times over (978 MB for a video of that size, measured in Apple's iPhone simulator), and gives up on a large one. It then reports the same kind of error as when you close the share sheet, so the app took it for that and said nothing. Now:
+  - A file over 100 MB opens on iOS's own page for files: tap **Open in…**, then **Save Video**. iOS copies the file from where the app keeps it, with no extra memory (measured too). ✕ (**Done** on iOS 18) brings you back to Pocket Pilot as you left it.
+  - If the share sheet can't take a smaller file, the app says so, and the next tap goes that other way.
+  - While iOS gets a file ready, the button shows it, and an impatient second tap doesn't count as a second try.
+- **Save with Safari, for files of any size.** Before, files over 1 GB couldn't be saved at all. Now they have **Save with Safari** (or the browser you use): Safari opens a page that downloads the file from your computer and says what to tap next. Files over 100 MB on an iPhone offer it too, as a second way. If the connection drops, Safari goes on where it stopped. This needs the 0.14.0 extension or Copilot app plugin on your computer; an older one says so.
+- **A file that was made again after it was listed opens.** Before, the app downloaded it to the end, took it for an old version, and showed **Download** again; a changed picture or text file loaded over and over. **Save** also never uses a file the app has let go of to make room: a file whose page is open is kept.
+- **Security:**
+  - The link for Safari is made only for a file the device may read, and only over its encrypted connection. It opens that one file, with a 256-bit key. The computer checks again at each use, also where the path really leads. The link ends 20 minutes after it was made if nobody used it, an hour after its last use, a day after it was made at the latest, and at once when you remove the device or Pocket Pilot restarts (a download that is running then starts over with a new link).
+  - Unlike the chat, that download isn't end-to-end encrypted: Cloudflare carries it like any https download, and never keeps it. Saving from the app stays end-to-end encrypted.
+  - Nothing sent this way opens as a page: every file is a download, and an HTML file is just a file.
+- Tested:
+  - In Apple's iPhone simulator (iOS 26.5 and 18.6), with Pocket Pilot on the Home Screen and a real relay: a 326 MB video saved from the app to Photos, all 326,000,000 bytes of it, and the app back as it was and connected again; a 1.3 GB video with a Swedish name through Safari; a download cut off at 100 MB, which Safari went on with, identical to the original.
+  - Links that iOS opens in an app's own browser download nothing there (a blank page), so *Save with Safari* opens Safari itself.
+  - In WebKit and Edge at iPhone size, against a real relay: a small file to the share sheet; cancelled; slow, with a second tap; refused by iOS, then the other way; a large file, byte for byte; the private link, a new one after a reconnect, its page, and one over 1 GB.
+  - Unit tests: the whole file and parts of it, only of the same version; links that end; a removed device's running download; a file that changes while it's sent (cut off, never half old and half new); a path that leads elsewhere by now; the setting turned off meanwhile; a browser that leaves early; the relay stopping during a download; what iOS says for a cancelled and for a failed share; a file made again after it was listed.
+  - Through a real Cloudflare tunnel: 120 MB byte for byte, with its length and its full name, going on in the middle, never from Cloudflare's cache.
+
 ## 0.13.1
 
 - **Forking a long conversation no longer looks stuck.** VS Code first copies the whole conversation into the new chat. That took about half a minute for a session that keeps 425 MB on disk, and several seconds even for a small one while VS Code is busy. The phone waited for VS Code's answer, which can come much later, so it kept showing *Forking the conversation…* although the fork was already there. Now:

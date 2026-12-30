@@ -14,6 +14,7 @@ const { deviceIdFor } = require('./store');
 const { loadSecureChannel, loadTotp } = require('./identity');
 const files = require('./files');
 const { IncomingFiles, MAX_UPLOAD } = require('./incoming');
+const { SaveLinks } = require('./saves');
 const { LinkedPaths, loadLinkParser } = require('./links');
 const { Places } = require('./places');
 const { isInside, isInFolder, realFolder } = require('./attachments');
@@ -215,6 +216,8 @@ class RelayServer extends EventEmitter {
     this.port = 0;
     // Files devices send, also across their reconnects.
     this.incoming = o.uploadFolder ? new IncomingFiles({ folder: o.uploadFolder, log: this.log }) : null;
+    // Files devices save with their own browser.
+    this.saves = new SaveLinks({ log: this.log });
   }
 
   async listen(port = 0, host = '127.0.0.1') {
@@ -250,6 +253,7 @@ class RelayServer extends EventEmitter {
   async close() {
     clearInterval(this._keepaliveTimer);
     for (const c of [...this.connections]) c.close(1001, 'Pocket Pilot stopped');
+    this.saves.closeAll();
     if (this.server) await new Promise((resolve) => this.server.close(() => resolve()));
     this.server = null;
     this.links?.flush();
@@ -304,9 +308,10 @@ class RelayServer extends EventEmitter {
     for (const c of [...this.connections]) {
       if (c.deviceId === deviceId || (c.device && c.device.id === deviceId)) c.revoke();
     }
-    // And the pages it opened on this computer, and the files it was sending.
+    // And the pages it opened on this computer, the files it was sending, and those it was saving.
     this.o.previews?.forgetDevice(deviceId);
     this.incoming?.forgetDevice(deviceId);
+    this.saves.forgetDevice(deviceId);
   }
 
   /**
@@ -374,6 +379,14 @@ class RelayServer extends EventEmitter {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.writeHead(405, common);
       return res.end();
+    }
+    // A file a paired device saves with its browser, by the link it got over its encrypted connection.
+    if (SaveLinks.handles(url.pathname)) {
+      this.saves.handle(req, res, url.pathname).catch((err) => {
+        this.log('warn', `Sending a file failed: ${err?.message || err}`);
+        res.destroy();
+      });
+      return undefined;
     }
     // Through the public tunnel, send visitors to the real (stable-origin) app instead of a copy.
     const viaTunnel = typeof req.headers['cf-connecting-ip'] === 'string';
@@ -593,8 +606,9 @@ class DeviceConnection extends EventEmitter {
       passkey: !!fresh.passkey,
       factor: fresh.passkey ? 'passkey' : fresh.totp ? 'totp' : null,
       // Browsing and downloading files (version of the `files` messages; 2: also what agents link to; 3: a
-      // listing marks what is closed, and `browse` 1 lets the device go up to the rest of this computer).
-      ...(o.isReadAllowed ? { files: 3, browse: this.relay.browsable() ? 1 : 0 } : {}),
+      // listing marks what is closed, and `browse` 1 lets the device go up to the rest of this computer; 4: a
+      // link saves a file with the device's own browser).
+      ...(o.isReadAllowed ? { files: 4, browse: this.relay.browsable() ? 1 : 0 } : {}),
       // The device may ask to start the agent host again when it has stopped.
       ...(o.restartAgentHost ? { restartAgent: 1 } : {}),
       // Opening the pages that run on this computer (preview.js); 0: not with this tunnel.
@@ -1080,6 +1094,7 @@ class DeviceConnection extends EventEmitter {
         o.store.remove(this.device.id);
         o.previews?.forgetDevice(this.device.id);
         this.relay.incoming?.forgetDevice(this.device.id);
+        this.relay.saves.forgetDevice(this.device.id);
         this.relay.emit('device-removed', this.device.id);
         this.close(4401, 'Device forgotten');
         break;
@@ -1308,9 +1323,10 @@ class DeviceConnection extends EventEmitter {
 
   /**
    * Browsing and downloading files (`files` messages): `list` a folder, `stat` one entry, `read` a piece
-   * of a file, or find the `recent` files under a folder. Only in the session folders, in what agents
-   * linked, and, when devices may go up from a session's folder, in the rest of this computer but its
-   * closed places (see _access). Answers with a `files.result` carrying the same id.
+   * of a file, get a `link` the device's own browser saves a file with (see SaveLinks), or find the
+   * `recent` files under a folder. Only in the session folders, in what agents linked, and, when devices
+   * may go up from a session's folder, in the rest of this computer but its closed places (see _access).
+   * Answers with a `files.result` carrying the same id.
    */
   async _files(m) {
     const { o } = this.relay;
@@ -1370,6 +1386,22 @@ class DeviceConnection extends EventEmitter {
           const r = await files.readPiece(at, offset, length);
           if (offset === 0) this.log('info', `Device "${this.device?.name}" is downloading ${at} (${r.size} bytes)`);
           return await reply({ ok: true, data: r.data.toString('base64'), size: r.size, mtime: r.mtime });
+        }
+        case 'link': {
+          const st = await files.statPath(at);
+          if (st.type !== 'file') return await fail('not-a-file', 'This is not a file');
+          // Judged again when the link is used, as above: a setting, or where this path leads, may have changed.
+          const allowed = async () => {
+            const now = this._access({ browse: this.relay.browsable(), links: this.relay.links });
+            if (await now.refusal(p)) return false;
+            const there = await now.realOf(p);
+            const would = there || (await now.wouldBe(p));
+            return !(await now.refusal(p, would)) && ((there || p) === at || would === at);
+          };
+          // Not for a device removed meanwhile.
+          if (this.revoked || this.state === 'closed') return undefined;
+          const link = this.relay.saves.create({ path: at, name: path.basename(p), deviceId: this.device.id, deviceName: this.device.name, ios: m.ios === true, allowed });
+          return await reply({ ok: true, path: link.path, expiresIn: link.expiresIn, size: st.size, mtime: st.mtime });
         }
         default:
           return await fail('unsupported', `Unknown file request: ${String(m.op).slice(0, 20)}`);

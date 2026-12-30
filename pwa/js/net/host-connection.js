@@ -6,7 +6,7 @@ import { normalizeCode } from '../core/totp.js';
 import { openSocket, SocketClosedError } from './socket.js';
 import { lookupHostUrl } from './rendezvous.js';
 
-export const APP_VERSION = '0.13.1';
+export const APP_VERSION = '0.14.0';
 // How long a typed authenticator code may still go along with a reconnect (codes last 30-90 seconds).
 const CODE_REUSE_MS = 75 * 1000;
 // A message over 64 MB (a very long chat) arrives with every string over 64 KB trimmed: tool output and
@@ -621,6 +621,20 @@ export class HostConnection extends EventTarget {
     }
     if (!r.ok) throw Object.assign(new Error(r.error === 'disconnected' ? 'The connection to your computer dropped' : r.error || 'Your computer could not read this'), { code: r.error === 'disconnected' ? 'offline' : r.code || 'error' });
     return r;
+  }
+
+  /** Whether the computer makes links to save a file with this device's browser (an older one doesn't). */
+  get canSaveByLink() {
+    return (this.welcome?.files || 0) >= 4;
+  }
+
+  /**
+   * A private link this device's browser saves the file at `uri` with, whatever its size: `{ url, expiresIn }`
+   * (seconds until it ends unused). `ios`: for Safari on an iPhone or iPad. Rejects like `files`.
+   */
+  async saveLink(uri, { ios = false } = {}) {
+    const r = await this.files('link', { uri, ...(ios ? { ios: true } : {}) });
+    return { url: `${this.record.url.replace(/\/+$/, '')}${r.path}`, expiresIn: r.expiresIn };
   }
 
   /**

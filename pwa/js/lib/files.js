@@ -1,7 +1,8 @@
 // Files on the PC: what they are, their addresses, downloading them in pieces (with progress, cancel
 // and resume after a dropped connection), and saving them on the device (the share sheet on a phone,
 // so an iPhone can "Save Video" to Photos or "Save to Files").
-import { isIos, appleDevice } from './push.js';
+import { isIos, isStandalone, appleDevice } from './push.js';
+import { deviceDescription } from './format.js';
 
 const TYPES = {
   video: { mp4: 'video/mp4', m4v: 'video/x-m4v', mov: 'video/quicktime', webm: 'video/webm', mkv: 'video/x-matroska', avi: 'video/x-msvideo' },
@@ -190,13 +191,22 @@ export class Download extends EventTarget {
     this.state = 'idle';
     this.size = size;
     this.mtime = mtime;
+    // What the list said it was started from: the file itself may be newer (see downloadFor).
+    this.listed = { size, mtime };
     this.received = 0;
     this.error = null;
     this.blob = null;
     this.usedAt = Date.now();
+    this.held = 0;
     this._url = null;
     this._run = 0;
     this._reset();
+  }
+
+  /** Keeps the downloaded file while it's shown, however much is downloaded meanwhile. Returns what ends it. */
+  hold() {
+    this.held++;
+    return () => void this.held--;
   }
 
   get resumable() {
@@ -237,7 +247,10 @@ export class Download extends EventTarget {
     this._url = null;
     this.blob = null;
     this._reset();
-    if (this.state === 'done' || this.state === 'running') this.state = 'idle';
+    if (this.state !== 'done' && this.state !== 'running') return;
+    this.state = 'idle';
+    // Not at once: it may be let go of while a page is drawn.
+    queueMicrotask(() => this.dispatchEvent(new Event('change')));
   }
 
   _reset() {
@@ -313,18 +326,18 @@ export class Download extends EventTarget {
 }
 
 // Downloads per connection, so a file keeps downloading (and stays downloaded) when its page closes. The
-// finished ones are kept up to KEEP_BYTES, the most recently used first.
+// finished ones are kept up to KEEP_BYTES, the most recently used first, and one whose page is open.
 const KEEP_BYTES = 600 * 1024 * 1024;
 const registry = new WeakMap();
 
-function keepWithin(conn) {
+export function keepWithin(conn, keep = KEEP_BYTES) {
   const all = registry.get(conn);
   if (!all) return;
   const done = [...all.values()].filter((d) => d.state === 'done').sort((a, b) => b.usedAt - a.usedAt);
   let total = 0;
   for (const d of done) {
     total += d.size;
-    if (total > KEEP_BYTES && d !== done[0]) {
+    if (total > keep && d !== done[0] && !d.held) {
       d.release();
       all.delete(d.uri);
     }
@@ -334,7 +347,7 @@ function keepWithin(conn) {
 /**
  * The download of `uri` from this connection's PC, made if needed. One for an older version of the file
  * (another size or last change than `known`) starts over, unless it is going on or can go on where it
- * stopped.
+ * stopped. One started from this same list is never older: it got the file as it was by then.
  */
 export function downloadFor(conn, uri, known = {}) {
   let all = registry.get(conn);
@@ -346,7 +359,8 @@ export function downloadFor(conn, uri, known = {}) {
     });
   }
   let d = all.get(uri);
-  const older = d && ((known.size !== undefined && known.size !== d.size) || (known.mtime && d.mtime && known.mtime !== d.mtime));
+  const other = (v) => (known.size !== undefined && known.size !== v.size) || (known.mtime && v.mtime && known.mtime !== v.mtime);
+  const older = d && other(d) && other(d.listed);
   if (older && d.state !== 'running' && !d.resumable) {
     d.release();
     all.delete(uri);
@@ -384,6 +398,10 @@ export function pictureAtt(conn, f) {
   return { type: 'lazy', label: name, load };
 }
 
+// Largest file handed to an iPhone's share sheet. iOS first reads a shared file into the app's memory, about
+// three times over, and gives up on a large one without showing anything (76 MB worked, 217 MB didn't).
+const MAX_SHARE = 100 * 1000 * 1000;
+
 /** Whether saving goes through the share sheet (phones and tablets) rather than a download. */
 export function savesByShare() {
   if (typeof navigator === 'undefined' || typeof navigator.share !== 'function' || typeof navigator.canShare !== 'function') return false;
@@ -397,29 +415,59 @@ export function saveLabel() {
 }
 
 /**
- * Saves a downloaded file on this device: the share sheet on a phone (call it straight from a tap, before
- * anything is awaited), a download elsewhere. Resolves to 'shared', 'cancelled' or 'downloaded'.
+ * How a downloaded file of `size` bytes is saved on this device: `share` (the share sheet), `page` (iOS's own
+ * page for a file, with Open in…, for a large file in the Home Screen app: iOS copies the file from where the
+ * app keeps it, whatever its size) or `download` (the browser's download).
  */
-export async function saveFile(blob, name, type = blob?.type) {
-  if (savesByShare()) {
-    const file = new File([blob], name, { type: type || 'application/octet-stream' });
+export function saveWay(size, { afterShareFailed = false } = {}) {
+  if (!savesByShare()) return 'download';
+  if (!isIos() || (size <= MAX_SHARE && !afterShareFailed)) return 'share';
+  return isStandalone() ? 'page' : 'download';
+}
+
+/** The browser that opens this app's links: Safari for an iPhone's Home Screen app, or the one it runs in. */
+export function linkBrowser() {
+  if (isIos() && isStandalone()) return 'Safari';
+  const name = deviceDescription().platform.split(' · ')[1];
+  return !name || name === 'Browser' ? 'your browser' : name;
+}
+
+/**
+ * The address that opens `url` in Safari itself. The Home Screen app opens other addresses in an in-app
+ * browser, which shows an empty page instead of downloading.
+ */
+export function inSafari(url) {
+  return isIos() && isStandalone() ? url.replace(/^https:/, 'x-safari-https:') : url;
+}
+
+/**
+ * Saves a finished download on this device, the given way: call it straight from a tap, before anything is
+ * awaited. Resolves to 'shared', 'cancelled', 'failed' (iOS didn't take the file: save it another way),
+ * 'page' or 'downloaded'.
+ */
+export async function saveFile(d, way = saveWay(d.size)) {
+  if (!d.blob) throw problem('gone', 'Download the file again to save it.');
+  if (way === 'share') {
+    const file = new File([d.blob], d.name, { type: d.type });
     if (navigator.canShare({ files: [file] })) {
       try {
         await navigator.share({ files: [file] });
         return 'shared';
       } catch (err) {
-        if (err?.name === 'AbortError') return 'cancelled';
+        // iOS calls both an AbortError: "…due to cancellation of share" and "…due to error while reading files".
+        if (err?.name === 'AbortError' && (!isIos() || /cancel/i.test(err.message || ''))) return 'cancelled';
+        // The tap is used up: the other way needs one of its own.
+        if (isIos()) return 'failed';
       }
     }
   }
-  const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  a.href = url;
-  a.download = name;
+  // The download's own address, kept as long as the file is: iOS reads the file only once Open in… is tapped.
+  a.href = d.url;
+  a.download = d.name;
   a.rel = 'noopener';
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60000);
-  return 'downloaded';
+  return way === 'page' ? 'page' : 'downloaded';
 }

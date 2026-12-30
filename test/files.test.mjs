@@ -6,7 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
-import { fileKind, mimeOf, formatSize, fileTime, childUri, underUri, baseName, partsUnder, crumbsOf, parentUri, Download, downloadFor, MAX_DOWNLOAD } from '../pwa/js/lib/files.js';
+import { fileKind, mimeOf, formatSize, fileTime, childUri, underUri, baseName, partsUnder, crumbsOf, parentUri, Download, downloadFor, keepWithin, saveWay, saveFile, linkBrowser, inSafari, MAX_DOWNLOAD } from '../pwa/js/lib/files.js';
 
 const require = createRequire(import.meta.url);
 const files = require('../extension/core/files.js');
@@ -306,6 +306,109 @@ test('phone: a file that changes while downloading starts over; cancel drops wha
   h.start();
   assert.equal(await settle(h), 'failed');
   assert.equal(h.error.code, 'too-large');
+});
+
+test('phone: a file made again after it was listed is downloaded once, as it is now, and a newer list starts it over', async () => {
+  const bytes = crypto.randomBytes(1200);
+  const pc = fakePc(bytes);
+  pc.mtime = 2000;
+  const uri = 'file:///c%3A/x/render.mp4';
+  const listed = { name: 'render.mp4', size: 1000, mtime: 1000 };
+  const d = downloadFor(pc, uri, listed);
+  d.start();
+  assert.equal(await settle(d), 'done');
+  // Its page asks again each time it draws, with what the list said.
+  assert.equal(downloadFor(pc, uri, listed), d);
+  assert.ok((await contents(d)).equals(bytes), 'not thrown away as an old one');
+  assert.equal(downloadFor(pc, uri, { ...listed, size: 1200, mtime: 2000 }), d, 'the new list shows this very version');
+  assert.notEqual(downloadFor(pc, uri, { ...listed, size: 1300, mtime: 3000 }), d);
+});
+
+test('phone: a file whose page is open is kept however much is downloaded; one let go of says so, and is not saved as nothing', async () => {
+  const pc = fakePc(crypto.randomBytes(1000));
+  const at = (name) => `file:///c%3A/x/${name}`;
+  const [a, b] = ['a.mp4', 'b.mp4'].map((name) => downloadFor(pc, at(name), { name }));
+  const close = a.hold();
+  for (const d of [a, b]) {
+    d.start();
+    assert.equal(await settle(d), 'done');
+    d.usedAt += d === b ? 5 : 0;
+  }
+  keepWithin(pc, 1500);
+  assert.ok(a.blob && b.blob, 'its page is open');
+  close();
+  let said = 0;
+  a.addEventListener('change', () => said++);
+  keepWithin(pc, 1500);
+  await sleep(0);
+  assert.deepEqual([a.blob, a.state, said, !!b.blob], [null, 'idle', 1, true]);
+  await assert.rejects(saveFile(a), (e) => e.code === 'gone' && /Download the file again/.test(e.message));
+});
+
+/** This process as a phone or computer for `fn(device)`: what was shared and clicked, and how sharing ends. */
+async function asDevice({ ua, standalone = false, share = true }, fn) {
+  const device = { shared: [], clicked: [], failShare: null };
+  const before = ['navigator', 'window', 'document'].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  const set = (k, value) => Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });
+  set('window', {});
+  set('navigator', {
+    userAgent: ua, platform: '', maxTouchPoints: 5, standalone,
+    ...(share ? { canShare: () => true, share: async ({ files: [f] }) => { device.shared.push(`${f.name} ${f.type} ${f.size}`); if (device.failShare) throw device.failShare; } } : {}),
+  });
+  set('document', { createElement: () => ({ click() { device.clicked.push(`${this.download} ${this.href}`); }, remove() {} }), body: { appendChild() {} } });
+  try {
+    await fn(device);
+  } finally {
+    for (const [k, d] of before) if (d) Object.defineProperty(globalThis, k, d); else delete globalThis[k];
+  }
+}
+const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.5 Mobile/15E148 Safari/604.1';
+const ANDROID = 'Mozilla/5.0 (Linux; Android 16; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36';
+const film = (size) => ({ name: 'film.mp4', type: 'video/mp4', size, blob: new Blob(['film'], { type: 'video/mp4' }), url: 'blob:film' });
+
+test('phone: an iPhone hands a small file to the share sheet and a large one to its own page for files, which takes any size', async () => {
+  await asDevice({ ua: IPHONE, standalone: true }, async (device) => {
+    assert.deepEqual([76e6, 217e6, 326e6].map((n) => saveWay(n)), ['share', 'page', 'page']);
+    assert.equal(await saveFile(film(76e6)), 'shared');
+    assert.deepEqual([device.shared, device.clicked], [['film.mp4 video/mp4 4'], []]);
+    assert.equal(await saveFile(film(326e6)), 'page');
+    assert.deepEqual([device.shared.length, device.clicked], [1, ['film.mp4 blob:film']], 'its own address for as long as it is kept, not one that runs out');
+    assert.equal(inSafari('https://pc.example/save/k/'), 'x-safari-https://pc.example/save/k/', 'Safari itself: the app\'s own browser downloads nothing');
+    assert.equal(linkBrowser(), 'Safari');
+  });
+  // As iOS has also put it for Home Screen apps, without naming a browser.
+  await asDevice({ ua: IPHONE.replace(/ Version.*/, ' Mobile/15E148'), standalone: true }, async () => assert.equal(linkBrowser(), 'Safari'));
+  await asDevice({ ua: IPHONE.replace('Version/26.5', 'CriOS/143.0.0.0') }, async () => assert.equal(linkBrowser(), 'Chrome'));
+  await asDevice({ ua: IPHONE }, async () => {
+    assert.equal(saveWay(326e6), 'download', 'in a Safari tab, Safari downloads it');
+    assert.equal(inSafari('https://pc.example/save/k/'), 'https://pc.example/save/k/');
+  });
+  await asDevice({ ua: ANDROID, standalone: true }, async () => assert.equal(saveWay(326e6), 'share'));
+  await asDevice({ ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/143.0.0.0', share: false }, async (device) => {
+    assert.equal(await saveFile(film(326e6)), 'downloaded');
+    assert.equal(device.clicked.length, 1);
+  });
+});
+
+test('phone: closing the share sheet changes nothing; a share iOS could not do is told apart, and goes another way next', async () => {
+  await asDevice({ ua: IPHONE, standalone: true }, async (device) => {
+    device.failShare = new DOMException('Abort due to cancellation of share.', 'AbortError');
+    assert.equal(await saveFile(film(5e6)), 'cancelled');
+    // Out of memory: an AbortError too, which used to pass for a cancelled one, so nothing happened.
+    device.failShare = new DOMException('Abort due to error while reading files.', 'AbortError');
+    assert.equal(await saveFile(film(5e6)), 'failed');
+    device.failShare = new DOMException('share() is already in progress', 'InvalidStateError');
+    assert.equal(await saveFile(film(5e6)), 'failed');
+    assert.equal(device.clicked.length, 0, 'nothing else opens without another tap');
+    assert.equal(saveWay(5e6, { afterShareFailed: true }), 'page');
+  });
+  await asDevice({ ua: ANDROID }, async (device) => {
+    device.failShare = new DOMException('The operation was aborted.', 'AbortError');
+    assert.equal(await saveFile(film(5e6)), 'cancelled', 'as Firefox puts it');
+    device.failShare = new DOMException('Permission denied', 'NotAllowedError');
+    assert.equal(await saveFile(film(60e6)), 'downloaded', 'too large to share on Android: a download');
+    assert.equal(device.clicked.length, 1);
+  });
 });
 
 test('demo: Files shows a small project, newest first, and downloads from it', async () => {

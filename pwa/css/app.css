@@ -331,7 +331,7 @@ a.btn { text-decoration: none; }
 .page-detail .errpart { margin: 0; }
 .page-wait { display: flex; align-items: center; gap: 10px; padding: 12px 2px; line-height: 1.45; color: var(--muted); }
 .page-open { height: 46px; font-size: 16px; }
-.page-open.busy { opacity: 0.75; pointer-events: none; }
+.page-open.busy, .save-link.busy { opacity: 0.75; pointer-events: none; }
 .page-notice { display: grid; gap: 6px; padding: 12px 14px; font-size: 14px; line-height: 1.45; background: var(--bg-3); border: 1px solid var(--line); border-radius: 8px; }
 .page-notice p { margin: 0; color: var(--text); }
 .page-notice-title { display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--strong); }

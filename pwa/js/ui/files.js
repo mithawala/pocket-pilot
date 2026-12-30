@@ -1,9 +1,10 @@
 // Files in a session's folder on the PC: the newest first (Recent) or folder by folder, and a page per
 // file that previews it (pictures, videos, sound, text) and downloads it to this device. An iPhone saves
-// through the share sheet: "Save Video" keeps a video in Photos, "Save to Files" keeps anything.
+// through the share sheet: "Save Video" keeps a video in Photos, "Save to Files" keeps anything. A large
+// file goes through iOS's own page for it, and one this app can't hold through Safari (see saveWay).
 import { html, useState, useEffect, useRef } from '../lib/ui.js';
 import { Icon, Sheet, Spinner, toast } from './common.js';
-import { fileKind, kindIcon, formatSize, fileTime, childUri, underUri, baseName, partsUnder, crumbsOf, parentUri, downloadFor, pictureAtt, saveFile, saveLabel, savesByShare, MAX_DOWNLOAD } from '../lib/files.js';
+import { fileKind, kindIcon, formatSize, fileTime, childUri, underUri, baseName, partsUnder, crumbsOf, parentUri, downloadFor, pictureAtt, saveFile, saveWay, saveLabel, savesByShare, linkBrowser, inSafari, MAX_DOWNLOAD } from '../lib/files.js';
 import { filePath, folderName, hostApp } from '../lib/format.js';
 import { canonicalLanguage, highlightElement } from '../lib/highlight.js';
 import { openPictures } from './viewer.js';
@@ -12,6 +13,8 @@ import { isIos } from '../lib/push.js';
 // Pictures and text up to these sizes open by themselves; anything else waits for Download.
 const AUTO_PICTURE = 25 * 1024 * 1024;
 const AUTO_TEXT = 1024 * 1024;
+// How long a tap on Save has to show something before the next one counts.
+const SAVE_WAIT_MS = 8000;
 // Text shown on the page (a longer file is still downloaded whole).
 const TEXT_PREVIEW = 200000;
 // Windows' own files, which nobody wants to download: in any folder, in a home folder (ntuser.dat…), and
@@ -80,13 +83,66 @@ function TextPreview({ blob, name }) {
   return html`<div class="md file-text"><pre><code key=${name} ref=${ref} class=${lang ? `language-${lang}` : ''}>${text}</code></pre></div>`;
 }
 
-/** The hint under Save, for what an iPhone's share sheet offers for this kind of file. */
-function saveHint(kind) {
+
+/** The hint under Save: what to tap next, for this kind of file and way of saving (see saveWay). */
+function saveHint(kind, way) {
   if (!savesByShare()) return '';
   if (!isIos()) return 'Choose where to keep it, or send it to an app.';
-  if (kind === 'video') return 'Choose Save Video to keep it in Photos, or Save to Files.';
-  if (kind === 'image') return 'Choose Save Image to keep it in Photos, or Save to Files.';
-  return 'Choose Save to Files, or send it to an app.';
+  const photos = { video: 'Save Video', image: 'Save Image' }[kind];
+  if (way === 'page') return `Opens on a page of its own. Tap Open in…, then ${photos ? `${photos} to keep it in Photos` : 'Save to Files or an app'}. ✕ or Done brings you back here.`;
+  if (way === 'download' && linkBrowser() !== 'Safari') return `Your browser downloads it. Open it there to keep it in ${photos ? 'Photos or ' : ''}Files.`;
+  if (way === 'download') return `Safari asks to download it. Then tap ↓ by the address, Downloads and the file${photos ? `, and Share → ${photos} to keep it in Photos` : ''}.`;
+  return photos ? `Choose ${photos} to keep it in Photos, or Save to Files.` : 'Choose Save to Files, or send it to an app.';
+}
+
+/**
+ * Saving a file with this device's browser, which downloads it from the computer by a private link: for a file
+ * this app can't hold or hand over. The link is ready before the tap, which must open it directly, and is asked
+ * for again before it runs out.
+ */
+function BrowserSave({ conn, uri, size, onBack }) {
+  const browser = linkBrowser();
+  const [got, setGot] = useState(null);
+  const [round, setRound] = useState(0);
+  const again = () => setRound((n) => n + 1);
+  useEffect(() => {
+    let stop = false;
+    let renew = null;
+    conn.saveLink(uri, { ios: isIos() && browser === 'Safari' }).then((r) => {
+      if (stop) return;
+      setGot({ url: r.url });
+      renew = setTimeout(again, r.expiresIn * 800);
+    }, (err) => !stop && setGot({ error: err }));
+    return () => {
+      stop = true;
+      clearTimeout(renew);
+    };
+  }, [uri, round]);
+  // Connected again: the computer may have a new address, or have restarted, and links don't outlive that. (Nor
+  // do timers run while this app is in the background.) A download that uses the old link goes on.
+  useEffect(() => {
+    const renewed = () => {
+      setGot(null);
+      again();
+    };
+    conn.addEventListener('ready', renewed);
+    return () => conn.removeEventListener('ready', renewed);
+  }, [conn]);
+  const back = onBack && html`<button class="btn ghost sm" onClick=${onBack}>Use the app instead</button>`;
+  if (got?.error) {
+    return html`<div class="file-actions">
+      <div class="errpart">${fileError(got.error, conn)}</div>
+      <button class="btn block" onClick=${() => { setGot(null); again(); }}><${Icon} name="refresh" /> Try again</button>
+      ${back}
+    </div>`;
+  }
+  return html`<div class="file-actions">
+    <a class=${`btn primary block save-link${got ? '' : ' busy'}`} href=${got ? inSafari(got.url) : undefined} target="_blank" rel="noopener" aria-disabled=${got ? undefined : 'true'}>
+      ${got ? html`<${Icon} name="download" />` : html`<${Spinner} />`} Save with ${browser} · ${formatSize(size)}
+    </a>
+    <div class="muted small file-hint">It opens a page that downloads the file from your computer and says what to tap next. Unlike your chats, the file isn’t end-to-end encrypted on the way.</div>
+    ${back}
+  </div>`;
 }
 
 /**
@@ -102,6 +158,7 @@ export function FileDetail({ conn, file, root, onBack, backLabel = 'Files', pict
   const [infoError, setInfoError] = useState(null);
   const d = downloadFor(conn, uri, { name, ...(info || {}) });
   useChanges(d);
+  useEffect(() => d.hold(), [d]);
   useEffect(() => {
     if (info) return undefined;
     let stop = false;
@@ -120,11 +177,39 @@ export function FileDetail({ conn, file, root, onBack, backLabel = 'Files', pict
   const size = d.size || info?.size || 0;
   const mtime = d.mtime || info?.mtime || 0;
   const tooLarge = size > MAX_DOWNLOAD;
+  // How it's saved, and whether the share sheet couldn't take it (it's saved another way then).
+  const [refused, setRefused] = useState(false);
+  const [byLink, setByLink] = useState(false);
+  const way = saveWay(size, { afterShareFailed: refused });
+  // A large file on an iPhone may also go straight to the browser, without this app holding it.
+  const other = conn.canSaveByLink && savesByShare() && way !== 'share' && html`<button class="btn ghost sm" onClick=${() => setByLink(true)}>Save with ${linkBrowser()} instead</button>`;
+  // iOS takes a moment to get a large file ready: the button shows it, and another tap meanwhile does nothing.
+  const [busy, setBusy] = useState(false);
+  const tappedAt = useRef(0);
+  const ready = () => {
+    tappedAt.current = 0;
+    setBusy(false);
+  };
+  useEffect(() => {
+    // Back from iOS's page for the file.
+    window.addEventListener('pageshow', ready);
+    return () => window.removeEventListener('pageshow', ready);
+  }, []);
   const save = () => {
+    if (Date.now() - tappedAt.current < SAVE_WAIT_MS) return;
+    tappedAt.current = Date.now();
+    setBusy(true);
     // Straight from the tap: iOS opens the share sheet only right after one.
-    saveFile(d.blob, name, d.type).then((how) => {
-      if (how === 'downloaded' && savesByShare()) toast(`Downloaded ${name}`);
-    }, (err) => toast(err.message, 'err'));
+    saveFile(d, way).then((how) => {
+      if (how === 'page') return void setTimeout(ready, SAVE_WAIT_MS);
+      ready();
+      if (how === 'failed') setRefused(true);
+      else if (how === 'downloaded' && savesByShare() && !isIos()) toast(`Downloaded ${name}`);
+      return undefined;
+    }, (err) => {
+      ready();
+      toast(err.message, 'err');
+    });
   };
   const openFull = () => {
     const here = { att: { type: 'url', url: d.url, label: name }, read: null };
@@ -142,23 +227,29 @@ export function FileDetail({ conn, file, root, onBack, backLabel = 'Files', pict
   let actions;
   if (infoError) actions = html`<div class="errpart">${fileError(infoError, conn)}</div>`;
   else if (!info && d.state === 'idle') actions = html`<div class="file-wait"><${Spinner} /></div>`;
-  else if (tooLarge) actions = html`<div class="errpart">At ${formatSize(size)}, this file is too large to download to your phone (up to ${formatSize(MAX_DOWNLOAD)}).</div>`;
+  else if (tooLarge && conn.canSaveByLink) actions = html`<${BrowserSave} conn=${conn} uri=${uri} size=${size} />`;
+  else if (tooLarge) actions = html`<div class="errpart">At ${formatSize(size)}, this file is too large for this app (up to ${formatSize(MAX_DOWNLOAD)}). Update Pocket Pilot on your computer to save it with ${linkBrowser()}.</div>`;
   else if (d.state === 'running') {
     actions = html`<div class="dl">
       <div class="dl-bar" role="progressbar" aria-label=${`Downloading ${name}`} aria-valuemin="0" aria-valuemax="100" aria-valuenow=${pct}><span style=${`width:${pct}%`}></span></div>
       <div class="dl-row"><span class="muted small grow">${size ? `${formatSize(d.received)} of ${formatSize(size)}` : 'Starting…'}</span><button class="btn sm" onClick=${() => d.cancel()}>Cancel</button></div>
     </div>`;
+  } else if (byLink) {
+    actions = html`<${BrowserSave} conn=${conn} uri=${uri} size=${size} onBack=${() => setByLink(false)} />`;
   } else if (d.state === 'done') {
-    const hint = saveHint(kind);
+    const hint = saveHint(kind, way);
     actions = html`<div class="file-actions">
-      <button class="btn primary block" onClick=${save}><${Icon} name=${savesByShare() ? 'share' : 'download'} /> ${saveLabel()}</button>
+      ${refused && html`<div class="errpart">iOS didn’t take the file that way. Tap ${saveLabel()} again: now it goes another way.</div>`}
+      <button class="btn primary block" onClick=${save} aria-busy=${busy ? 'true' : undefined}>${busy ? html`<${Spinner} />` : html`<${Icon} name=${way === 'share' ? 'share' : 'download'} />`} ${saveLabel()}</button>
       ${hint && html`<div class="muted small file-hint">${hint}</div>`}
+      ${other}
     </div>`;
   } else {
     const failed = d.state === 'failed';
     actions = html`<div class="file-actions">
       ${failed && html`<div class="errpart">${fileError(d.error, conn)}</div>`}
       <button class="btn primary block" onClick=${() => d.start()}><${Icon} name=${d.resumable ? 'refresh' : 'download'} /> ${d.resumable ? `Resume · ${formatSize(d.received)} of ${formatSize(size)}` : `${failed ? 'Try again' : 'Download'} · ${formatSize(size)}`}</button>
+      ${other}
     </div>`;
   }
   return html`<div class="file-detail">
